@@ -5,6 +5,23 @@
 - What it is: table-top proof-of-concept predictive maintenance rig — ESP32 edge sensing + real-time web-based 3D Digital Twin / SCADA dashboard, simulating a mining conveyor belt's health monitoring and fault-response system.
 - Motor is an intentional, honest scoping choice: a 12V DC geared motor stands in for a real industrial AC conveyor motor as a safer hackathon-demo substitute — say this explicitly if asked, not a limitation to hide.
 
+## Repo structure
+```
+conveyorpulse/
+├── CLAUDE.md              # root — architecture, telemetry contract, glossary
+├── firmware/
+│   ├── CLAUDE.md          # firmware-specific conventions, state machine notes TBD(rest to be  decided as we go)
+├── backend/
+│   ├── CLAUDE.md          # backend-specific conventions
+│   └── src/               # Node.js + Express + ws
+├── frontend/
+│   ├── CLAUDE.md          # frontend-specific conventions
+│   └── src/               # React — other libraries TBD
+└── docs/
+    └── pitch.md           # narrative + objection handling
+```
+Ownership split (6 people): 1–2 per folder (firmware, backend, frontend). `docs/` is low-traffic, anyone touches it as needed. Each subfolder's `CLAUDE.md` should stay scoped to that module — schema/contract/glossary stuff that's shared across all three lives only in the root `CLAUDE.md`, not duplicated.
+
 ## Hardware (finalized)
 | Component | Purpose | Interface |
 |---|---|---|
