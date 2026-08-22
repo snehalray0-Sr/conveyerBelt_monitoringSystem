@@ -1,5 +1,12 @@
 # ConveyorPulse — Project Context (SIH26008)
 
+## Response conventions
+- Default to plain text/markdown explanations in chat — do not create HTML files, 
+  artifacts, or other output files unless I explicitly ask for one (e.g. "make a file", 
+  "save this as").
+- Keep answers concise. Don't restate my question, don't add unnecessary preamble/summary 
+  sections, don't over-explain unless I ask for depth.
+
 ## Overview
 - Event: Smart India Hackathon 2026 — Problem Statement SIH26008 (Belt Joint Rupture and Conveyor Belt Damages in Iron Ore Mining, Ministry of Steel / NMDC)
 - What it is: table-top proof-of-concept predictive maintenance rig — ESP32 edge sensing + real-time web-based 3D Digital Twin / SCADA dashboard, simulating a mining conveyor belt's health monitoring and fault-response system.

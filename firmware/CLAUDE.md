@@ -1,0 +1,320 @@
+# ConveyorPulse — Firmware
+
+Scope: everything under `firmware/`. Root `CLAUDE.md` owns the architecture overview,
+the telemetry contract, and the shared glossary. This file owns how firmware code is
+written, reviewed, and flashed.
+
+Read the **Non-negotiables** section before changing any file in this directory.
+
+---
+
+## Target and toolchain
+
+| | |
+|---|---|
+| Board | ESP32 DevKit V1 (30-pin), dual-core Xtensa LX6 |
+| FQBN | `esp32:esp32:esp32doit-devkit-v1` |
+| Framework | Arduino-ESP32 core 2.0.x |
+| Main sketch | `firmware/motor_guard/motor_guard.ino` |
+| Serial | 115200 baud |
+
+FreeRTOS tick rate is assumed to be **1000 Hz**. `safetyTask` yields with
+`vTaskDelay(1)`, which costs ~1 ms at 1000 Hz and ~10 ms at 100 Hz. A build
+configured at 100 Hz silently collapses the loop rate from ~500 Hz to ~90 Hz.
+The `loop_hz` field in telemetry is how you detect this — check it after any
+core or board-package upgrade.
+
+### Build and flash
+
+```bash
+# from firmware/
+arduino-cli compile --fqbn esp32:esp32:esp32doit-devkit-v1 motor_guard
+arduino-cli upload  --fqbn esp32:esp32:esp32doit-devkit-v1 -p /dev/ttyUSB0 motor_guard
+arduino-cli monitor -p /dev/ttyUSB0 -c baudrate=115200
+```
+
+### Library pins
+
+Pin exact versions in `firmware/libraries.txt`. Do not float these — Adafruit
+sensor libraries have changed `begin()` signatures between majors, and
+ArduinoJson v6 → v7 changed the document API entirely.
+
+| Library | Version | Notes |
+|---|---|---|
+| Adafruit INA219 | 1.2.x | `begin(TwoWire*)` |
+| Adafruit MPU6050 | 2.2.x | `begin(addr, TwoWire*)`; `getEvent()` returns `bool` |
+| Adafruit MLX90614 | 2.1.x | `begin(addr, TwoWire*)` |
+| Adafruit Unified Sensor | 1.1.x | transitive |
+| WebSockets (Markus Sattler) | 2.4.x | `WebSocketsServer` |
+| ArduinoJson | 7.x | `JsonDocument`, `doc["k"].to<JsonObject>()` |
+
+---
+
+## Non-negotiables
+
+These are not style preferences. Each one exists because violating it produces a
+failure that is silent on the bench and dangerous in operation. If a change
+requires breaking one of these, stop and raise it rather than working around it.
+
+**N1 — The trip decision is local to Core 1, always.**
+`safetyTask` must reach its cutoff decision using only local state and sensor
+reads. It may never depend on Core 0, WiFi, the WebSocket server, a connected
+client, or the backend — *not even to log the event*. New features attach to
+Core 0 as complementary, non-blocking signals. Nothing gets inserted into
+Core 1's path.
+
+**N2 — Relay first, then everything else.**
+In `executeTrip()`, `assertCutoff()` is the first statement. Physical cutoff must
+have already happened before any queue push, serialisation, or network call is
+reached. Never reorder these. Never add a statement above `assertCutoff()`.
+
+**N3 — `xQueueSend` from Core 1 uses timeout 0.**
+Non-negotiable. A blocking send stalls the real-time loop when Core 0 is wedged
+mid-reconnect and the queue is full. Dropping a telemetry packet is acceptable;
+Core 1 waiting on anything is not. All Core 1 sends go through `queuePush()` —
+do not call `xQueueSend` directly.
+
+**N4 — Fault checks use raw per-loop values, never accumulator output.**
+The 250 ms accumulators exist only for telemetry. Averaging a 3 ms current spike
+across a 250 ms window dilutes it below threshold and defeats the entire design.
+If you see an accumulator referenced anywhere inside the fault-evaluation block,
+that is a bug.
+
+**N5 — Vibration telemetry is RMS, not mean.**
+Vibration is an oscillation regardless of the motor being DC. A plain average
+cancels toward zero. `RmsAccumulator`, always. This has been accidentally
+regressed once already when the current-sensing path was simplified for DC —
+guard it.
+
+**N6 — Accumulators: read out first, then reset.**
+`value()` then `reset()`, in that order, in the same block. Reversing the two
+lines reports zero on every packet forever, and the bug presents as a dead sensor.
+
+**N7 — Core 1 does no dynamic allocation.**
+No `String`, no `new`, no `malloc`, no `std::vector`, nothing that can touch the
+heap inside `safetyTask` or anything it calls. Fixed-size structs and stack
+locals only. Heap allocation has unbounded worst-case latency.
+
+**N8 — No remote command surface.**
+Inbound WebSocket messages are ignored by design. Nothing off-device may
+influence the relay. Do not add a remote reset, a remote threshold override, or
+a remote arm/disarm. If someone asks for one, the answer is a physical button
+wired to Core 1, not a network message.
+
+---
+
+## Task and core layout
+
+| Task | Core | Priority | Stack | Role |
+|---|---|---|---|---|
+| `safetyTask` | 1 | 3 | 8192 | Hard real-time. Owns the relay. |
+| `networkTask` | 0 | 1 | 12288 | WiFi + WebSocket server. Best-effort. |
+| Arduino `loopTask` | — | — | — | Deleted in `loop()` via `vTaskDelete(NULL)` |
+
+Core 1 and Core 0 are physically separate cores executing simultaneously. There
+is no scheduler interleaving between them — FreeRTOS only time-slices tasks
+sharing a core. Core 0 shares with the ESP32's internal WiFi stack tasks, which
+is exactly why it is not allowed near the relay.
+
+Do not pin anything else to Core 1.
+
+### Inter-core communication
+
+Two queues, both created in `setup()`:
+
+- `g_qTelemetry` — 16 slots of `TelemetryPacket`. Best-effort. Overflow increments
+  `g_queueDrops` and is reported on the wire.
+- `g_qTrip` — 1 slot, written with `xQueueOverwrite`. Never blocks, never fails.
+  The trip record is too important to lose to a full queue. Core 0 drains this
+  **first and unconditionally**, before touching the telemetry queue.
+
+`TelemetryPacket` is one atomic unit — current, vibration, temperature, rpm and
+metadata travel together. Never split a reading across two messages.
+
+---
+
+## State machine
+
+```
+ST_BOOT ──500ms blanking──► ST_WAITING_PASS_1 ──pass 1──► ST_CALIBRATING
+                                    │                            │
+                              10s watchdog                    pass 2
+                                    ▼                            ▼
+                              ST_TRIPPED ◄──any fault──── ST_STEADY_STATE
+```
+
+`ST_TRIPPED` is **terminal**. Recovery requires a power cycle. Auto-reclosing
+onto an unknown fault destroys equipment; every real motor protection relay
+latches for the same reason. Do not add a transition out of `ST_TRIPPED`.
+
+Fail-safe paths that trip *before* any threshold exists — these are deliberate:
+
+- No magnet within 10 s of boot → `SENSOR_FAILURE`
+- Second magnet pass never arrives → `CALIBRATION_TIMEOUT`
+- `MAX_SENSOR_FAULTS` consecutive bad I2C reads → `SENSOR_FAILURE`
+- Sensor `begin()` fails in `setup()` → cutoff held, LED blinks, no motor
+
+---
+
+## Threshold derivation
+
+Thresholds are **derived from this motor's measured baseline at boot**, never
+hardcoded. Do not introduce absolute constants for any trip level.
+
+| Threshold | Formula | Config symbol |
+|---|---|---|
+| Current | `I_avg × 1.75` | `K_CURRENT` |
+| Rotation period | `T_nominal × 1.25` | `K_PERIOD` |
+| Vibration | `a_avg + 2.5 g` | `OFFSET_VIBRATION_G` |
+| Temperature | `Temp_start + 35 °C` | `OFFSET_TEMPERATURE_C` |
+
+Baselines accumulate between magnet pass 1 and pass 2. `g_cal` is written once at
+lock and is read-only thereafter; Core 0 reads it only after observing
+`g_calibrated`, so no lock is required. Preserve that write-once discipline.
+
+**Range constraint:** `MPU_ACCEL_RANGE` must exceed `a_avg + OFFSET_VIBRATION_G`.
+At the ±2 g default the part saturates at 2.0 g and a 2.5 g threshold is
+mathematically unreachable — the vibration trip silently never fires. Currently
+`MPU6050_RANGE_8_G`. If `OFFSET_VIBRATION_G` is raised, re-check this.
+
+---
+
+## Sensor timing
+
+| Sensor | Bus | Clock | Cadence | Why |
+|---|---|---|---|---|
+| INA219 | `Wire` | 400 kHz | every loop | Fast electrical signal |
+| MPU6050 | `Wire` | 400 kHz | every loop | Instantaneous shock detection |
+| MLX90614 | `Wire1` | 100 kHz | 100 ms | SMBus part; ~100 ms internal refresh |
+
+The MLX90614 is on its **own bus** deliberately. It is rated to 100 kHz; sharing
+one bus forces INA219 and MPU6050 down with it and roughly halves the loop rate.
+Do not consolidate the buses.
+
+Temperature is throttled with a non-blocking `millis()` gate, never a `delay()`.
+Reading it faster returns an identical number and costs ~1.2 ms of bus time.
+
+Vibration metric: `| ‖a‖ / g − 1.0 |`, in g. Subtracting the static 1 g field this
+way makes it orientation-independent. Residual accelerometer bias cancels because
+the threshold is an offset from the measured baseline, not an absolute figure.
+
+---
+
+## Pin map — do not reassign casually
+
+| GPIO | Role | Constraint |
+|---|---|---|
+| 21 / 22 | I2C bus A (SDA/SCL) | INA219 + MPU6050 |
+| 16 / 17 | I2C bus B (SDA/SCL) | MLX90614 only |
+| 25 | Relay `IN` | External 10 kΩ pull-up to module logic rail |
+| 26 | Buzzer (via 2N2222) | ~30 mA exceeds safe direct GPIO drive |
+| 27 | Status LED | 330 Ω series |
+| 33 | Hall sensor, IRQ | `INPUT_PULLUP`, `FALLING` edge |
+
+**Never use GPIO 0, 2, 12 or 15** for any of the above. These are strapping pins
+sampled at reset. GPIO 12 (MTDI) held high at boot selects a 1.8 V flash rail and
+the board will not start — which presents as a dead ESP32.
+
+The 10 kΩ pull-up on GPIO 25 is load-bearing, not optional: ESP32 GPIOs are
+high-impedance from power-on until `pinMode()` runs, and again during brownout.
+Without it, the motor can run while nothing is supervising it.
+
+---
+
+## Code conventions
+
+- **Globals** shared across cores: `g_` prefix, `volatile`, and a comment naming
+  which core writes and which reads.
+- **ISRs**: `IRAM_ATTR`, no allocation, no `Serial`, no I2C, no floating point.
+  Multi-word ISR state is published through a `portMUX` critical section —
+  reading a counter and a timestamp non-atomically can tear and produce a
+  rotation period that never happened.
+- **Safety-path statements** are tagged `// [SAFETY-PATH]`. Treat these as
+  append-only; do not reorder or insert above them.
+- **Invariant sites** are tagged `// [I1]` … `// [I8]` matching the
+  Non-negotiables above. Keep the tags when refactoring — they are how a reviewer
+  finds these in a 900-line file.
+- **Deliberate deviations** from the spec are tagged `// [OPT-n]` with a comment
+  explaining the reasoning. Add to this scheme rather than silently changing
+  behaviour.
+- **Timer comparisons** use unsigned subtraction — `(uint32_t)(now - then) >= X`
+  — never `now >= then + X`. The latter breaks on `millis()` rollover at ~49.7 days.
+- **JSON** serialises into the static `g_jsonBuffer`, never a `String`. Long-lived
+  network tasks that concatenate Strings fragment the heap and eventually fail to
+  allocate at the worst moment.
+- Config constants live **only** in the `USER CONFIGURATION` block at the top.
+  No magic numbers in function bodies.
+
+---
+
+## Things that look like bugs but are not
+
+Do not "fix" these:
+
+- **Stall detection polls elapsed time rather than reacting to the hall ISR.**
+  A jam produces no further magnet edges, so an edge-driven period check could
+  never fire on the one fault it exists to catch.
+- **Core 0 blocks on `xQueueReceive` with a 10 ms timeout, not indefinitely.**
+  `webSocket.loop()` needs periodic servicing. The task still sleeps and still
+  wakes instantly on a packet; the cap only guarantees a wake during silence.
+- **`ST_TRIPPED` re-asserts the relay every pass.** Cheap, and it survives a
+  glitch on the GPIO line.
+- **The trip packet is pushed to both the mailbox and the telemetry queue.**
+  Deliberate redundancy; the dashboard deduplicates by `type` + `t_ms`.
+- **`confirm_mA` is read 2 ms *after* the cutoff.** That delay is the point — it
+  lets the bus settle so the reading is meaningful. It is not in the trip path;
+  the relay is already open.
+
+---
+
+## Before committing firmware changes
+
+1. Does the change touch `safetyTask` or anything it calls? If yes, re-read the
+   Non-negotiables and state which ones the change interacts with in the commit
+   message.
+2. `grep` for `xQueueSend` — every Core 1 call site goes through `queuePush()`.
+3. `grep` for accumulator names inside the fault-evaluation block — there should
+   be zero hits.
+4. Confirm `assertCutoff()` is still the first statement in `executeTrip()`.
+5. Flash and check `loop_hz` in telemetry. A drop below ~300 Hz means something
+   blocking got added to the loop.
+6. Physically trigger one fault and confirm the relay opens with WiFi disabled.
+   This is the only test that actually validates N1.
+
+---
+
+## Open items
+
+- Hardware watchdog IC on the relay line, so a missing kick opens the contacts
+  without the ESP32's cooperation. Currently the relay holds its last state if
+  the MCU crashes — the weakest point in the design.
+- mDNS (`ESPmDNS`) so the dashboard can reach `conveyorpulse.local` instead of a
+  DHCP-assigned IP. Android browsers resolve `.local` unreliably; keep an IP
+  override path.
+- INA219 shunt sizing. Stock 0.1 Ω + `setCalibration_32V_2A()` clips near 3.2 A.
+  Measure actual motor stall current; fit 0.01 Ω if it exceeds that.
+- Multi-magnet rotation sensing (3 at 120°) to cut stall detection time.
+- Vibration bandwidth is limited to ~250 Hz by loop rate and 94 Hz by the MPU's
+  DLPF. Real bearing-defect frequencies need FIFO burst reads at 1 kHz+.
+
+---
+
+## Firmware glossary
+
+Terms used in this directory. Shared project terms live in the root `CLAUDE.md`.
+
+- **Blanking** — the 500 ms window after boot during which motor inrush current
+  is ignored.
+- **Calibration lock** — the moment the second magnet pass completes and `g_cal`
+  becomes read-only. Emits `CALIBRATION_LOCKED`.
+- **Black box** — the 100-point circular buffer of raw samples at 20 ms
+  (2.0 s of history), frozen on trip and dumped by Core 0.
+- **Freeze handshake** — `g_bbFrozen` set by Core 1 at trip, after which Core 1
+  never writes the buffer again. This is what makes a lock-free dump by Core 0
+  correct.
+- **Fast loop / real-time loop** — one iteration of `safetyTask`. Target ~500 Hz.
+- **Trip mailbox** — `g_qTrip`, the 1-slot `xQueueOverwrite` queue carrying the
+  trip record.
+- **Cutoff verification** — reading the INA219 after the relay opens. Its logic
+  rail bypasses the relay, so a non-zero reading means welded contacts.
+- **Pass** — one magnet transit past the hall sensor; one shaft revolution.
