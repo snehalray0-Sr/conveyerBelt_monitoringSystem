@@ -1,0 +1,165 @@
+========================================================================================================================
+                          ConveyorPulse v2.2.0 — DUAL-CORE EXECUTION ARCHITECTURE
+========================================================================================================================
+
+ [ CORE 1: Safety & Real-Time Engine (Prio 3) ]           [ CORE 0: Network & WebSocket Engine (Prio 1) ]
+ ──────────────────────────────────────────────           ───────────────────────────────────────────────
+                       │                                                        │
+                       ▼                                                        ▼
+         ┌─────── setup() Entry ────────┐                             ┌─ WiFi & Server Boot ─┐
+         │ 1. pinMode(RELAY) -> RUN     │                             │ • WiFi.begin(STA)    │
+         │    (FIRST statement on boot) │                             │   (15s timeout)      │
+         │ 2. Wire  @ 400kHz (INA, MPU) │                             └──────────┬───────────┘
+         │    DS18B20 on GPIO16 (1-Wire)│                                        │
+         │ 3. begin() all 3 sensors     │                             ┌──────────┴──────────┐
+         └─────────────┬────────────────┘                        [ STA Mode ]        [ SoftAP Fallback ]
+                       │                                         ws://<ip>:81        ws://192.168.4.1:81
+            ┌──────────┴──────────┐                                   └──────────┬──────────┘
+          All OK             Any begin() fails                                   ▼
+            │                     │                                   ┌─ webSocket.begin() ─┐
+            │                     ▼                                   │ • on CONNECT:       │
+            │           ┌─ FAIL-SAFE HALT ─┐                          │   Send HELLO with   │
+            │           │ • assertCutoff() │                          │   seq, thresholds,  │
+            │           │ • LED blinks     │                          │   warn_thresholds,  │
+            │           │ • Motor halts    │                          │   and rpm_cv_pct    │
+            │           └──────────────────┘                          └──────────┬──────────┘
+            ▼                                                                    │
+   ╔═══════════════════════════════════════════════════════════╗                │
+   ║  safetyTask for(;;) — EVERY PASS, EVERY STATE (~500 Hz)     ║                │
+   ║  Runs BEFORE switch(g_state) below. NOT steady-state-only — ║                │
+   ║  this is why a dead sensor trips even mid-calibration.      ║                │
+   ╟──────────────────────────────────────────────────────────-─╢                │
+   ║ 1. ACQUIRE                                                   ║                │
+   ║      sampleUs = micros()                                     ║                │
+   ║      INA219  -> raw mA                                       ║                │
+   ║      MPU6050 -> |‖a‖/g - 1.0| raw g                           ║                │
+   ║      DS18B20 -> raw °C (2-phase, ~750 ms cycle)              ║                │
+   ║ 2. SENSOR INTEGRITY (fail-safe; fires in ANY state)          ║                │
+   ║      sensorFaults >= 5 && g_state != ST_TRIPPED              ║                │
+   ║        ──► executeTrip(SENSOR_FAILURE)                       ║                │
+   ║ 3. ROTATION: hallSnapshot() -> new pass?                     ║                │
+   ║      periodTracker.push(period)                    [OPT-13] ║                │
+   ║ 4. BLACK BOX: blackBoxPush() every 20 ms                     ║                │
+   ║      (100 pts = 2.0 s pre-incident ring)                     ║                │
+   ╚═════════════════════════╤═══════════════════════════════════╝                │
+                             ▼                                                    │
+                    switch (g_state) { ... }                                     │
+                             │                                                    │
+                             ▼                                                    │
+   [ STATE: ST_BOOT ]                                                            │
+   • 500 ms inrush blanking                                                      │
+   • Capture Temp_start & hallReset()                                            │
+            │                                                                    │
+            ▼                                                                    │
+   [ STATE: ST_WAITING_PASS_1 ]                                                  │
+   • 10s wide watchdog armed                                                     │
+   • No telemetry queued yet (ACQUIRE above still runs) ───────────────────────────┤ (Dashboard shows state from HELLO)
+        │                                                                        │
+        ├── Watchdog expires ──► executeTrip(SENSOR_FAILURE)                     │
+        │                                                                        │
+     (Pass 1: Magnet passes Hall sensor)                                         │
+        │                                                                        │
+        ▼                                                                        │
+   [ PASS 1: ISR CAPTURE ]                                                       │
+   • portMUX: count++, t1 = stamp                                                │
+   • Reset calCurrent & calVib accumulators                                      │
+        │                                                                        │
+        ▼                                                                        │
+   [ STATE: ST_CALIBRATING ]                                                     │
+   • 10s watchdog re-armed                                                       │
+   • calCurrent.add(mA) & calVib.add(g) every pass                               │
+        │                                                                        │
+        ├── Watchdog expires ──► executeTrip(CALIBRATION_TIMEOUT)                │
+        │                                                                        │
+     (Pass 2: Magnet passes Hall sensor again)                                   │
+        │                                                                        │
+        ▼                                                                        │
+   [ PASS 2: CALIBRATION LOCK ]                                                  │
+   • Nominal period T_nominal = t2 - t1                                          │
+   • Derive TRIP Thresholds (I*1.75, a+2.5g, T+35°C, P*1.25)                     │
+   • [OPT-14] Derive WARN Band = Trip * 0.80                                     │
+   • [OPT-13] periodTracker.reset(); warnSticky = 0                              │
+   • g_calibrated = true (write-once lock) & LED ON                              │
+   • p.seq = nextSeq() [OPT-12] stamped BEFORE push                              │
+   • queuePush(CALIBRATION_LOCKED) ─────────────────────────────────────────────►│ Broadcast Event JSON
+        │                                                                        │ + Baselines & Warn Thresholds
+        ▼                                                                        │
+   [ STATE: ST_STEADY_STATE ]                                                    ▼
+   Every pass, once the global ACQUIRE / SENSOR INTEGRITY /              ┌─── Core 0 Event Loop ───┐
+   ROTATION / BLACK BOX steps above have already run:                    │ webSocket.loop()        │
+        │                                                                │                         │
+        ▼                                                                │ 1. qTrip receive(0)     │
+ ╔═══════════════════════════════════════════════════════════════════╗   │    (drained FIRST,      │
+ ║        [I3] RAW THRESHOLD EVALUATION — THE TRIP DECISION          ║   │     unconditionally)    │
+ ║             (Evaluates RAW values; never averages)                ║   │                         │
+ ╚═══════════════════════════════════════════════════════════════════╝   │ 2. if bbDumpPending:    │
+   ├─ mA     >= I_thresh       ──► OVERCURRENT                           │    BLACKBOX_DUMP        │
+   ├─ vib_g  >= a_thresh       ──► VIBRATION                             │    (Pre-incident ring,  │
+   ├─ °C     >= Temp_thresh    ──► OVERTEMPERATURE                       │     4 chunks x 25 rows) │
+   ├─ (now - lastPassMs) >= T_thresh ──► ROTATION_STALL                  │                         │
+   │                                                                     │ 3. if bbSent && !pbSent │
+   ├── FAULT DETECTED ──► ┌─── executeTrip() ────────────────────────┐   │       && g_pbFrozen:    │
+   │                      │ 1. assertCutoff() [FIRST, PIN_RELAY=HIGH]│   │    POSTTRIP_DUMP [O-15] │
+   │                      │ 2. response_us = micros() - sampleUs     │   │    (Gated on freeze     │
+   │                      │ 3. g_bbFrozen = true (Freeze PRE-buffer) │   │     flag: decaying curve│
+   │                      │ 4. g_state = ST_TRIPPED                  │   │     proves 0A cutoff)   │
+   │                      │ 5. Read confirm_mA (verify 0A cutoff)    │   │                         │
+   │                      │ 6. p.seq = nextSeq() ONCE [OPT-12]       │   │ 4. qTelemetry           │
+   │                      │ 7. warn_level = TRIP [OPT-14]            │   │    receive(10 ms)       │
+   │                      │ 8. xQueueOverwrite(qTrip) ───────────────┼──►│    (Sleeps, 0% CPU,     │
+   │                      │ 9. queuePush(..., timeout 0)             │   │     wakes on packet)    │
+   │                      │10. bbDumpPending = true                  │   │                         │
+   │                      └──────────────────┬───────────────────────┘   └────────────┬────────────┘
+   │                                         │                                        │
+   │                                         ▼                                        │
+   │                      ┌── [ STATE: ST_TRIPPED — LATCHED ] ──────────┐             │
+   │                      │ • assertCutoff() re-asserted EVERY pass     │             │
+   │                      │ • [OPT-15] POST-EVENT BLACK BOX:            │             │
+   │                      │   while (!g_pbFrozen):                      │             │
+   │                      │     - postBoxPush() every 20 ms (50 pts/1s) │             │
+   │                      │     - vTaskDelay(1) (1 tick, not 50 ms)     │             │
+   │                      │     - buffer full -> __sync_synchronize()   │             │
+   │                      │       g_pbFrozen = true ────────────────────┼─────────────┤ Unblocks Step 3
+   │                      │   then: vTaskDelay(50 ms) lockdown idle     │             │ (POSTTRIP_DUMP)
+   │                      │ • HARD LOCK (Power cycle only)              │             │
+   │                      └─────────────────────────────────────────────┘             │
+   │                                                                                  │
+   └── ALL CLEAR ───────► ╔═════════════════════════════════════════════╗             │
+                          ║  [OPT-14] WARNING TIER — REPORTING ONLY     ║             │
+                          ║  (Non-blocking; touches no GPIO or state)   ║             │
+                          ╚═════════════════════════════════════════════╝             │
+                            warnSticky |= evaluateWarnings(RAW values)                │
+                             ├─ mA      >= 0.80 * I_thresh                            │
+                             ├─ vib_g   >= 0.80 * a_thresh                            │
+                             ├─ °C      >= 0.80 * Temp_thresh                         │
+                             └─ elapsed >= 0.80 * T_thresh                            │
+                            │                                                         │
+                            ▼                                                         │
+                          Accumulate: accCurrent, accVib(RMS), accTemp                │
+                            │                                                         │
+                            └─ Every 250 ms:                                          │
+                                1. rpm_cv_pct = periodTracker.cvPercent() [OPT-13]    │
+                                2. p.seq = nextSeq() [OPT-12]                         │
+                                3. warn_flags = warnSticky; warnSticky = 0 [I4]       │
+                                4. Read FIRST: mean(), rms(), mean()                  │
+                                5. THEN reset accumulators                            │
+                                6. queuePush(TELEMETRY, timeout 0) ───────────────────►│ Stream Live UI
+                            │                                                         │ (Seq gap tracking)
+   [ HEARTBEAT ] ───────────┴─ loopsThisWindow++ (embedded in every packet)           │
+   [ YIELD ] ───────────────┴─ vTaskDelay(1) (1 tick, feeds Task Watchdog)            │
+                            │                                                         │
+                            └─► Loops back to the top of safetyTask's for(;;)         │
+                                (global ACQUIRE block runs again, then the switch)     │
+
+ loop() { vTaskDelete(NULL); } <-- Arduino loopTask deleted; Core 1 dedicated to safetyTask
+========================================================================================================================
+                          POST-TRIP DUMP SEQUENCE ON THE WIRE
+========================================================================================================================
+  1. EMERGENCY_TRIP       (Immediate alert packet with raw trip snapshot & measured response_us)
+         │
+         ▼
+  2. BLACKBOX_DUMP        (2.0 s pre-incident history: 100 samples @ 20 ms cadence)
+         │
+         ▼
+  3. POSTTRIP_DUMP        (1.0 s post-incident decay curve: 50 samples @ 20 ms cadence, sent once g_pbFrozen)
+========================================================================================================================

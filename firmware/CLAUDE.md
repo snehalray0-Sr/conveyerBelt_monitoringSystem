@@ -43,8 +43,9 @@ ArduinoJson v6 → v7 changed the document API entirely.
 |---|---|---|
 | Adafruit INA219 | 1.2.x | `begin(TwoWire*)` |
 | Adafruit MPU6050 | 2.2.x | `begin(addr, TwoWire*)`; `getEvent()` returns `bool` |
-| Adafruit MLX90614 | 2.1.x | `begin(addr, TwoWire*)` |
 | Adafruit Unified Sensor | 1.1.x | transitive |
+| OneWire (Paul Stoffregen) | 2.3.x | 1-Wire bus protocol for DS18B20 |
+| DallasTemperature (milesburton) | 3.9.x | `getTempCByIndex()`; call `setWaitForConversion(false)` — the default blocks for the full ~750ms conversion |
 | WebSockets (Markus Sattler) | 2.4.x | `WebSocketsServer` |
 | ArduinoJson | 7.x | `JsonDocument`, `doc["k"].to<JsonObject>()` |
 
@@ -131,6 +132,15 @@ Two queues, both created in `setup()`:
 `TelemetryPacket` is one atomic unit — current, vibration, temperature, rpm and
 metadata travel together. Never split a reading across two messages.
 
+Every packet carries a monotonic `seq`, stamped by Core 1 **before** the queue
+push. The stamp staying ahead of the drop is the point: it makes a gap at the
+dashboard mean "a packet was lost" rather than "nothing was sent". A gap with
+`queue_drops` rising means Core 0 could not keep up; a gap with `queue_drops`
+flat means the link lost it. The trip packet is stamped once and that same
+number goes to both the mailbox and the telemetry queue — two numbers would
+break the dashboard's `type` + `t_ms` deduplication. Stamp with `nextSeq()` at
+the packet fill site, never inside `queuePush()`.
+
 ---
 
 ## State machine
@@ -168,6 +178,16 @@ hardcoded. Do not introduce absolute constants for any trip level.
 | Vibration | `a_avg + 2.5 g` | `OFFSET_VIBRATION_G` |
 | Temperature | `Temp_start + 35 °C` | `OFFSET_TEMPERATURE_C` |
 
+**Warning tier.** Advisory levels are a *fraction of the derived trip
+threshold* (`K_WARN_FRACTION`, `K_WARN_PERIOD_FRACTION`), never independent
+numbers — expressed this way a warning level can never be configured above the
+level that actually opens the relay. The warning tier is a reporting path only:
+it is evaluated in `evaluateWarnings()` **after** the trip decision for that
+pass has already been made, it touches no GPIO and no state, and nothing in it
+may ever reach the relay. It uses raw per-loop values like the trip check (N4),
+latched sticky across the telemetry window so a brief excursion between packets
+is not lost, and cleared only after being read out into the packet (N6).
+
 Baselines accumulate between magnet pass 1 and pass 2. `g_cal` is written once at
 lock and is read-only thereafter; Core 0 reads it only after observing
 `g_calibrated`, so no lock is required. Preserve that write-once discipline.
@@ -185,14 +205,18 @@ mathematically unreachable — the vibration trip silently never fires. Currentl
 |---|---|---|---|---|
 | INA219 | `Wire` | 400 kHz | every loop | Fast electrical signal |
 | MPU6050 | `Wire` | 400 kHz | every loop | Instantaneous shock detection |
-| MLX90614 | `Wire1` | 100 kHz | 100 ms | SMBus part; ~100 ms internal refresh |
+| DS18B20 | 1-Wire, single GPIO | — | ~750 ms (two-phase) | 12-bit conversion time; not I2C at all, so it never shares Bus A |
 
-The MLX90614 is on its **own bus** deliberately. It is rated to 100 kHz; sharing
-one bus forces INA219 and MPU6050 down with it and roughly halves the loop rate.
-Do not consolidate the buses.
+DS18B20 is not on an I2C bus — it's a 1-Wire contact probe on its own GPIO
+(`PIN_DS18B20`), so there's no second I2C bus to manage at all (Bus B / `Wire1`
+existed only for the MLX90614 this replaced, and is gone entirely now).
 
-Temperature is throttled with a non-blocking `millis()` gate, never a `delay()`.
-Reading it faster returns an identical number and costs ~1.2 ms of bus time.
+Its conversion time (~750 ms at 12-bit) is far longer than the fast loop can
+tolerate blocking for, so it runs as an explicit two-phase cycle: call
+`requestTemperatures()` (non-blocking, since `setWaitForConversion(false)` was
+set in `setup()`), then come back `DS18B20_CONVERSION_MS` later and read the
+result with `getTempCByIndex(0)`. Never call it with the library's default
+blocking wait — that would stall `safetyTask` for most of a second.
 
 Vibration metric: `| ‖a‖ / g − 1.0 |`, in g. Subtracting the static 1 g field this
 way makes it orientation-independent. Residual accelerometer bias cancels because
@@ -205,7 +229,8 @@ the threshold is an offset from the measured baseline, not an absolute figure.
 | GPIO | Role | Constraint |
 |---|---|---|
 | 21 / 22 | I2C bus A (SDA/SCL) | INA219 + MPU6050 |
-| 16 / 17 | I2C bus B (SDA/SCL) | MLX90614 only |
+| 16 | DS18B20 1-Wire data | External 4.7 kΩ pull-up to 3.3V (external-power mode) |
+| 17 | — | Free — was I2C bus B / SCL, unused since MLX90614 (1-Wire needs one pin only) |
 | 25 | Relay `IN` | External 10 kΩ pull-up to module logic rail |
 | 26 | Buzzer (via 2N2222) | ~30 mA exceeds safe direct GPIO drive |
 | 27 | Status LED | 330 Ω series |
@@ -261,6 +286,10 @@ Do not "fix" these:
   glitch on the GPIO line.
 - **The trip packet is pushed to both the mailbox and the telemetry queue.**
   Deliberate redundancy; the dashboard deduplicates by `type` + `t_ms`.
+- **`ST_TRIPPED` yields one tick instead of sleeping 50 ms while the post-event
+  buffer is filling.** The 20 ms capture cadence is unreachable at a 50 ms
+  sleep. It reverts to the 50 ms sleep the moment `g_pbFrozen` is set.
+  `assertCutoff()` still runs first on every pass either way.
 - **`confirm_mA` is read 2 ms *after* the cutoff.** That delay is the point — it
   lets the bus settle so the reading is meaningful. It is not in the trip path;
   the relay is already open.
@@ -309,9 +338,20 @@ Terms used in this directory. Shared project terms live in the root `CLAUDE.md`.
   becomes read-only. Emits `CALIBRATION_LOCKED`.
 - **Black box** — the 100-point circular buffer of raw samples at 20 ms
   (2.0 s of history), frozen on trip and dumped by Core 0.
+- **Post-event black box** — a second, *linear* 50-point buffer (`g_postBox`,
+  1.0 s at 20 ms) that starts recording where the pre-incident buffer freezes.
+  It captures the current collapsing to zero after the contacts are commanded
+  open: `confirm_mA` is one instant of evidence, this is the whole decay curve,
+  and a chattering or welded contact cannot hide in it. Fills once, then
+  freezes itself via `g_pbFrozen`. Core 0 must wait on that flag before
+  dumping — reading a buffer Core 1 is still filling gives a torn record.
 - **Freeze handshake** — `g_bbFrozen` set by Core 1 at trip, after which Core 1
   never writes the buffer again. This is what makes a lock-free dump by Core 0
-  correct.
+  correct. `g_pbFrozen` is the same handshake for the post-event buffer.
+- **Rotation CV** — `rpm_cv_pct`, the coefficient of variation of the last 8
+  measured shaft periods. Scale-free, so it stays comparable across motors and
+  speeds. Telemetry only — it never trips. A failing bearing or a slipping belt
+  makes the period wobble long before the mean RPM reaches the stall threshold.
 - **Fast loop / real-time loop** — one iteration of `safetyTask`. Target ~500 Hz.
 - **Trip mailbox** — `g_qTrip`, the 1-slot `xQueueOverwrite` queue carrying the
   trip record.

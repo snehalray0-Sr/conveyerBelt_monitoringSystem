@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ConveyorPulse — SIH26008</title>
+<style>
+  :root{
+    --bg:#f7f8fa; --panel:#ffffff; --ink:#14181f; --muted:#5b6472;
+    --line:#dfe3e9; --accent:#0f6fd6; --accent2:#00897b; --warn:#c0392b;
+    --chip:#eef3f9; --ok:#1e8e3e;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#0f1216; --panel:#161b22; --ink:#e6e9ee; --muted:#9aa4b2;
+           --line:#262d36; --accent:#4d9df0; --accent2:#2bbba8; --warn:#ff6b5b;
+           --chip:#1d242d; --ok:#4ec97a; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
+  .wrap{max-width:1080px;margin:0 auto;padding:28px 20px 60px}
+  header.top{border-bottom:3px solid var(--accent);padding-bottom:14px;margin-bottom:22px}
+  h1{margin:0 0 4px;font-size:27px;letter-spacing:-.4px}
+  .sub{color:var(--muted);font-size:13.5px}
+  .tagline{margin-top:10px;font-size:15px;font-weight:600;color:var(--accent2)}
+  section{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+    padding:18px 20px;margin-bottom:16px}
+  h2{font-size:16.5px;margin:0 0 12px;display:flex;align-items:center;gap:9px}
+  .num{background:var(--accent);color:#fff;width:24px;height:24px;border-radius:6px;
+    display:inline-flex;align-items:center;justify-content:center;font-size:13px;flex:0 0 auto}
+  h3{font-size:13px;text-transform:uppercase;letter-spacing:.7px;color:var(--muted);
+    margin:16px 0 7px}
+  h3:first-of-type{margin-top:0}
+  ul{margin:0 0 0 2px;padding-left:18px}
+  li{margin:4px 0}
+  b{color:var(--accent2)}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+  .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
+  @media(max-width:760px){.grid2,.grid3{grid-template-columns:1fr}}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:6px;display:block;overflow-x:auto}
+  th,td{border:1px solid var(--line);padding:7px 9px;text-align:left;vertical-align:top}
+  th{background:var(--chip);font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--muted)}
+  .card{background:var(--chip);border-radius:8px;padding:11px 13px;font-size:13.5px}
+  .card b{display:block;color:var(--ink);font-size:13px;margin-bottom:3px}
+  .kpi{text-align:center;background:var(--chip);border-radius:8px;padding:12px 8px}
+  .kpi .v{font-size:22px;font-weight:700;color:var(--accent)}
+  .kpi .l{font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+  .fig{overflow-x:auto;margin:10px 0 4px}
+  svg{display:block;margin:0 auto;max-width:100%;height:auto}
+  .cap{text-align:center;font-size:12px;color:var(--muted);margin-top:2px}
+  a{color:var(--accent)}
+  .pill{display:inline-block;background:var(--chip);border:1px solid var(--line);
+    border-radius:99px;padding:2px 9px;font-size:12px;margin:2px 3px 2px 0}
+  .warnbox{border-left:3px solid var(--warn);padding-left:11px}
+  .okbox{border-left:3px solid var(--ok);padding-left:11px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="top">
+  <h1>ConveyorPulse</h1>
+  <div class="sub">SIH 2026 · PS <b>SIH26008</b> · Belt Joint Rupture &amp; Conveyor Belt Damage in Iron Ore Mining · Ministry of Steel / NMDC</div>
+  <div class="tagline">Belt-health prediction read from the drive, not from inside the belt — retrofit to any existing conveyor.</div>
+</header>
+
+<!-- 1 -->
+<section>
+  <h2><span class="num">1</span> Proposed Solution</h2>
+  <div class="grid2">
+    <div>
+      <h3>What it is</h3>
+      <ul>
+        <li>Bolt-on <b>ESP32 edge node</b> on the drive end — current, vibration, IR temperature, one Hall pulse per belt revolution.</li>
+        <li>Node <b>self-learns this belt's own baseline</b> in two revolutions; thresholds are multiples of that, never hardcoded.</li>
+        <li>Deviation → <b>relay cutoff in &lt;20 ms, on-chip</b>, then a live 3D digital twin shows cause &amp; pre-fault replay.</li>
+      </ul>
+      <h3>How it addresses the problem</h3>
+      <ul>
+        <li>A weakening splice changes drive load &amp; vibration <i>before</i> it ruptures → warning, not post-mortem.</li>
+        <li>Hall pulse timestamps every anomaly to a <b>belt position</b> → names the failing joint.</li>
+        <li>Cutoff is local, so it fires even if network, PLC or cloud is dead — stops rip propagation and spillage.</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Innovation &amp; uniqueness</h3>
+      <ul>
+        <li><b>Belt-agnostic:</b> no embedded loops, no special belt, no re-splicing — works on fabric <i>and</i> steel-cord.</li>
+        <li><b>Zero moving wires:</b> only a passive magnet rides the belt; every sensor is stationary.</li>
+        <li><b>Self-verified trip:</b> post-cutoff current re-read proves the contactor actually opened — detects welded contacts.</li>
+        <li><b>Black-box:</b> 20 ms-resolution circular buffer of the seconds before the fault, auto-dumped for root cause.</li>
+      </ul>
+      <div class="grid3" style="margin-top:14px">
+        <div class="kpi"><div class="v">&lt;20 ms</div><div class="l">Trip latency</div></div>
+        <div class="kpi"><div class="v">0</div><div class="l">Belt modification</div></div>
+        <div class="kpi"><div class="v">4-in-1</div><div class="l">Fault sources</div></div>
+      </div>
+    </div>
+  </div>
+
+  <h3>Where we differ from what already exists in the market</h3>
+  <p style="margin:0 0 6px;font-size:13.5px;color:var(--muted)">Rip detection is a solved, crowded category — Continental CONTI RipProtect/MultiProtect, Becker BRS, Flexco Rip&nbsp;Prevent+, Fenner Dunlop Rip Ranger, Roxon, CMU-NREC scanners. Our claim is not "first", it is <b>different physics, different price band, different failure moment</b>.</p>
+  <table>
+    <tr><th style="width:19%">Dimension</th><th style="width:40%">Existing commercial systems</th><th>ConveyorPulse</th></tr>
+    <tr><td><b>Sensing basis</b></td><td>Conductive loops vulcanised <i>inside</i> the belt, or X-ray / line-scan vision of the belt surface</td><td>Drive-side electro-mechanical signature (current + vibration + revolution phase) — the belt is untouched</td></tr>
+    <tr><td><b>When it acts</b></td><td>Mostly <i>reactive</i> — a loop must already be severed, or a tear must already be visible</td><td><i>Predictive</i> — degrading splice shifts load &amp; vibration trend before rupture</td></tr>
+    <tr><td><b>Belt compatibility</b></td><td>Needs loop-embedded or steel-cord belts; retrofit means re-splicing the belt</td><td>Any belt, any age, any vendor — clamp on at the drive, nothing enters the belt</td></tr>
+    <tr><td><b>Commissioning</b></td><td>Vendor engineer sets per-site thresholds; re-tune after belt change</td><td>Auto-baselines itself in 2 revolutions; a belt swap re-calibrates on next power-up</td></tr>
+    <tr><td><b>Cutoff path</b></td><td>Sensor → controller → PLC → contactor; latency in 100s of ms, PLC-dependent</td><td>Sensor → same MCU → relay; sub-20 ms, needs no PLC, no WiFi, no cloud</td></tr>
+    <tr><td><b>Failure of the safety device</b></td><td>Welded contactor generally undetected</td><td>Post-trip current read verifies the cutoff and raises a distinct alarm state</td></tr>
+    <tr><td><b>Cost / reach</b></td><td>Capex justified only on high-value trunk conveyors</td><td>Sensor BOM in low thousands of ₹ → deployable on the <i>many</i> small &amp; secondary conveyors currently unmonitored</td></tr>
+    <tr><td><b>Data</b></td><td>Proprietary, vendor-locked dashboards</td><td>Open JSON telemetry contract + 3D digital twin; plugs into NMDC's own systems</td></tr>
+  </table>
+  <p style="margin:9px 0 0;font-size:13.5px" class="okbox"><b>One-line differentiator:</b> incumbents protect <i>a belt they had to modify</i>, after damage begins. We predict from the drive on <i>a belt already installed</i> — which is what makes it affordable enough to cover an entire plant instead of one conveyor.</p>
+</section>
+
+<!-- 2 -->
+<section>
+  <h2><span class="num">2</span> Technology &amp; Implementation</h2>
+  <div class="grid2">
+    <div>
+      <h3>Technology stack</h3>
+      <ul>
+        <li><b>Hardware:</b> ESP32 DevKit V1 (dual-core), INA219 current, MPU6050 vibration, MLX90614 IR temp, A3144 Hall, L298N driver, relay cutoff, SSD1306 OLED + buzzer.</li>
+        <li><b>Firmware:</b> C++ / Arduino on FreeRTOS — Core 1 safety loop, Core 0 network, inter-core queue.</li>
+        <li><b>Backend:</b> Node.js + Express + WebSocket; LLM health-summary service.</li>
+        <li><b>Frontend:</b> React + Three.js digital twin + Recharts time-series.</li>
+      </ul>
+      <div style="margin-top:8px">
+        <span class="pill">ESP32</span><span class="pill">FreeRTOS</span><span class="pill">I²C</span>
+        <span class="pill">WebSocket</span><span class="pill">Node.js</span><span class="pill">React</span>
+        <span class="pill">Three.js</span><span class="pill">ArduinoJson</span>
+      </div>
+      <h3>Methodology</h3>
+      <ul>
+        <li><b>Boot → 2 magnet passes → baseline locked</b> → steady state.</li>
+        <li>Raw instantaneous values drive safety; 250 ms windowed mean/RMS drives telemetry only.</li>
+        <li>Fault = logical OR of four independent checks; any one trips the relay.</li>
+        <li>Deliverable: working table-top rig with a 12 V geared motor standing in for the industrial AC drive.</li>
+      </ul>
+    </div>
+    <div>
+      <h3>System flow</h3>
+      <div class="fig">
+      <svg viewBox="0 0 400 470" role="img" aria-label="ConveyorPulse data and safety flow">
+        <defs>
+          <marker id="a" markerWidth="9" markerHeight="9" refX="7" refY="3" orient="auto">
+            <path d="M0,0 L7,3 L0,6 z" fill="currentColor"/>
+          </marker>
+        </defs>
+        <g font-size="11" font-family="sans-serif" fill="currentColor" color="currentColor">
+          <rect x="20" y="8" width="360" height="52" rx="7" fill="none" stroke="currentColor" opacity=".45"/>
+          <text x="200" y="25" text-anchor="middle" font-weight="700">SENSORS (all stationary)</text>
+          <text x="200" y="43" text-anchor="middle" font-size="10.5" opacity=".85">INA219 · MPU6050 · MLX90614 · Hall A3144</text>
+
+          <line x1="200" y1="60" x2="200" y2="86" stroke="currentColor" marker-end="url(#a)"/>
+
+          <rect x="20" y="88" width="360" height="118" rx="7" fill="none" stroke="#0f6fd6" stroke-width="2"/>
+          <text x="200" y="106" text-anchor="middle" font-weight="700" fill="#0f6fd6">CORE 1 — REAL-TIME SAFETY LOOP</text>
+          <text x="200" y="124" text-anchor="middle" font-size="10.5">raw instantaneous value vs. self-learned threshold</text>
+          <rect x="36" y="134" width="150" height="26" rx="5" fill="none" stroke="currentColor" opacity=".5"/>
+          <text x="111" y="151" text-anchor="middle" font-size="10">OK → keep running</text>
+          <rect x="214" y="134" width="150" height="26" rx="5" fill="none" stroke="#c0392b" stroke-width="1.6"/>
+          <text x="289" y="151" text-anchor="middle" font-size="10" fill="#c0392b">FAULT → RELAY OPEN</text>
+          <text x="200" y="180" text-anchor="middle" font-size="10.5" fill="#c0392b" font-weight="600">&lt; 20 ms · no network in the path</text>
+          <text x="200" y="196" text-anchor="middle" font-size="10">then re-read current → cutoff verified?</text>
+
+          <line x1="200" y1="206" x2="200" y2="232" stroke="currentColor" marker-end="url(#a)"/>
+          <text x="208" y="223" font-size="10" opacity=".8">FreeRTOS queue (0-timeout)</text>
+
+          <rect x="20" y="234" width="360" height="46" rx="7" fill="none" stroke="currentColor" opacity=".45"/>
+          <text x="200" y="252" text-anchor="middle" font-weight="700">CORE 0 — NETWORK TASK</text>
+          <text x="200" y="269" text-anchor="middle" font-size="10.5">JSON serialise · WiFi · WebSocket</text>
+
+          <line x1="200" y1="280" x2="200" y2="306" stroke="currentColor" marker-end="url(#a)"/>
+
+          <rect x="20" y="308" width="360" height="46" rx="7" fill="none" stroke="currentColor" opacity=".45"/>
+          <text x="200" y="326" text-anchor="middle" font-weight="700">BACKEND — Node.js + ws</text>
+          <text x="200" y="343" text-anchor="middle" font-size="10.5">fan-out · history · AI health summary</text>
+
+          <line x1="200" y1="354" x2="200" y2="380" stroke="currentColor" marker-end="url(#a)"/>
+
+          <rect x="20" y="382" width="360" height="76" rx="7" fill="none" stroke="#00897b" stroke-width="2"/>
+          <text x="200" y="400" text-anchor="middle" font-weight="700" fill="#00897b">DASHBOARD</text>
+          <text x="200" y="417" text-anchor="middle" font-size="10.5">3D digital twin · live charts vs thresholds</text>
+          <text x="200" y="433" text-anchor="middle" font-size="10.5">trip cause · response time · black-box replay</text>
+          <text x="200" y="450" text-anchor="middle" font-size="10" opacity=".8">operator sees it — but never decides the cutoff</text>
+        </g>
+      </svg>
+      </div>
+      <div class="cap">Fig 1 — Safety decision never leaves the chip; everything above the dashboard line is advisory.</div>
+    </div>
+  </div>
+
+  <h3>Fault detection logic</h3>
+  <div class="fig">
+  <svg viewBox="0 0 900 150" role="img" aria-label="Four independent fault checks OR-ed into one cutoff">
+    <g font-size="11.5" font-family="sans-serif" fill="currentColor" color="currentColor">
+      <g>
+        <rect x="8" y="12" width="150" height="46" rx="6" fill="none" stroke="currentColor" opacity=".55"/>
+        <text x="83" y="31" text-anchor="middle" font-weight="700">OVERCURRENT</text>
+        <text x="83" y="47" text-anchor="middle" font-size="10">I &gt; 1.75 × I_baseline</text>
+      </g>
+      <g>
+        <rect x="8" y="66" width="150" height="46" rx="6" fill="none" stroke="currentColor" opacity=".55"/>
+        <text x="83" y="85" text-anchor="middle" font-weight="700">VIBRATION</text>
+        <text x="83" y="101" text-anchor="middle" font-size="10">a &gt; a_baseline + 2.5 g</text>
+      </g>
+      <g>
+        <rect x="186" y="12" width="150" height="46" rx="6" fill="none" stroke="currentColor" opacity=".55"/>
+        <text x="261" y="31" text-anchor="middle" font-weight="700">OVERTEMPERATURE</text>
+        <text x="261" y="47" text-anchor="middle" font-size="10">T &gt; T_start + 35 °C</text>
+      </g>
+      <g>
+        <rect x="186" y="66" width="150" height="46" rx="6" fill="none" stroke="currentColor" opacity=".55"/>
+        <text x="261" y="85" text-anchor="middle" font-weight="700">ROTATION STALL</text>
+        <text x="261" y="101" text-anchor="middle" font-size="10">gap &gt; 1.25 × T_nominal</text>
+      </g>
+      <path d="M158 35 H360 M158 89 H360 M336 35 H360 M336 89 H360" stroke="currentColor" opacity=".5" fill="none"/>
+      <path d="M360 35 V62 M360 89 V62 M360 62 H392" stroke="currentColor" opacity=".5" fill="none" marker-end="url(#a)"/>
+      <rect x="396" y="40" width="86" height="44" rx="22" fill="none" stroke="#c0392b" stroke-width="2"/>
+      <text x="439" y="60" text-anchor="middle" font-weight="700" fill="#c0392b">OR</text>
+      <text x="439" y="75" text-anchor="middle" font-size="9.5" fill="#c0392b">any one trips</text>
+      <path d="M482 62 H524" stroke="currentColor" marker-end="url(#a)"/>
+      <rect x="528" y="40" width="130" height="44" rx="6" fill="none" stroke="#c0392b" stroke-width="2"/>
+      <text x="593" y="59" text-anchor="middle" font-weight="700" fill="#c0392b">RELAY OPEN</text>
+      <text x="593" y="74" text-anchor="middle" font-size="10">buzzer + LED + OLED</text>
+      <path d="M658 62 H700" stroke="currentColor" marker-end="url(#a)"/>
+      <rect x="704" y="30" width="188" height="64" rx="6" fill="none" stroke="#00897b" stroke-width="2"/>
+      <text x="798" y="49" text-anchor="middle" font-weight="700" fill="#00897b">SELF-VERIFY</text>
+      <text x="798" y="65" text-anchor="middle" font-size="10">re-read current ≈ 0 A?</text>
+      <text x="798" y="81" text-anchor="middle" font-size="10">no → WELDED CONTACT alarm</text>
+      <text x="450" y="132" text-anchor="middle" font-size="10.5" opacity=".8">All four thresholds are derived from this motor's own calibration pass — nothing is hardcoded.</text>
+    </g>
+  </svg>
+  </div>
+  <div class="cap">Fig 2 — Four independent fault sources, OR-ed, followed by a verification step no commercial rip system performs.</div>
+</section>
+
+<!-- 3 -->
+<section>
+  <h2><span class="num">3</span> Feasibility, Risks &amp; Mitigation</h2>
+  <h3>Feasibility</h3>
+  <ul>
+    <li>All sensors are off-the-shelf I²C modules; ESP32 dual-core comfortably runs a ~500 Hz safety loop beside WiFi.</li>
+    <li>Sensor BOM in low thousands of rupees per node — orders of magnitude below embedded-loop retrofits.</li>
+    <li>Purely additive install: nothing is cut into the belt, no downtime beyond a drive-end mounting.</li>
+  </ul>
+  <table>
+    <tr><th style="width:30%">Challenge / Risk</th><th style="width:32%">Why it matters</th><th>Mitigation</th></tr>
+    <tr><td>Mine dust, water, vibration on electronics</td><td>Field survival of sensors and enclosure</td><td>IP-rated enclosure, non-contact IR sensing across an air gap, sensors on stationary bearing housings only</td></tr>
+    <tr><td>False trips from load surges</td><td>Nuisance stoppages destroy operator trust</td><td>Per-motor auto-baselining + multiplier factors that are configurable and echoed on the wire; trend confirmation before advisory alerts</td></tr>
+    <tr><td>Single IR point ≠ thermal field</td><td>Risk of overclaiming to evaluators</td><td>Stated openly; twin renders it as an illustrative gradient, and the pitch says so</td></tr>
+    <tr><td>WiFi loss / backend down</td><td>Safety must not depend on the link</td><td>Cutoff is entirely on Core 1; queue send uses 0 timeout so the network can never stall the safety loop</td></tr>
+    <tr><td>Welded relay contacts</td><td>A cutoff that silently didn't happen</td><td>Independent post-trip current read; <b>cutoff_verified:false</b> raises a distinct, louder alarm state</td></tr>
+    <tr><td>12 V DC motor vs industrial AC drive</td><td>Scale-up credibility</td><td>Declared as a deliberate safe demo substitute; migration path is a current transformer + AC contactor, sensing logic unchanged</td></tr>
+    <tr><td>Incumbent vendors already in the market</td><td>"Why you?"</td><td>We target the untouched long tail of conveyors, on a retrofit basis they structurally cannot serve</td></tr>
+  </table>
+</section>
+
+<!-- 4 -->
+<section>
+  <h2><span class="num">4</span> Impact &amp; Benefits</h2>
+  <div class="grid3">
+    <div class="card"><b>Safety — workers</b>Unplanned belt rupture and manual near-belt inspection are prime injury sources. A sub-20 ms automatic cutoff and a "which joint is degrading" alert both reduce exposure.</div>
+    <div class="card"><b>Economic — plant</b>Iron-ore conveyor downtime is costed per hour, not per day. Catching a splice before it parts converts an emergency stoppage into a planned shift-change repair.</div>
+    <div class="card"><b>Environmental</b>A ruptured belt spills ore along the corridor and wastes the energy of a dragging, misaligned drive. Early trips cut spillage, reclamation effort and wasted power.</div>
+  </div>
+  <h3>Target audience &amp; what changes for them</h3>
+  <ul>
+    <li><b>Maintenance crew:</b> a named, position-tagged suspect joint plus black-box replay, instead of walking kilometres of belt.</li>
+    <li><b>Plant operations:</b> conveyors that currently have <i>zero</i> instrumentation get covered, because the per-node cost allows it.</li>
+    <li><b>NMDC / Ministry of Steel:</b> open telemetry, no vendor lock-in, and an indigenous, scalable retrofit path across sites.</li>
+  </ul>
+</section>
+
+<!-- 5 -->
+<section>
+  <h2><span class="num">5</span> Research &amp; Technical References</h2>
+  <ul>
+    <li>Rip Detection — technology overview · <a href="https://conveyorbeltguide.com/rip-detection.html">conveyorbeltguide.com/rip-detection.html</a></li>
+    <li>Conveyor Belt Monitoring: New Technologies for the Protection of Conveyor Belting · <a href="https://www.bulk-online.com/en/article/white-paper/conveyor-belt-monitoring-new-technologies-protection-conveyor-belting">bulk-online.com</a></li>
+    <li>Surface Scanner Makes Conveyor Belt Damage Visible (white paper) · <a href="https://www.bulk-online.com/en/article/white-paper/checking-belts-intactness-surface-scanner-makes-conveyor-belt-damage-visible">bulk-online.com</a></li>
+    <li>Comparison of belt condition-monitoring technologies, pros &amp; cons · <a href="https://roxon.com/conveyor-belt-condition-monitoring-system-comparison/">roxon.com</a></li>
+    <li>Belt Inspection robotics research · <a href="https://www.nrec.ri.cmu.edu/solutions/mining/belt-inspection/">CMU National Robotics Engineering Center</a></li>
+    <li>Component datasheets: INA219, MPU6050, MLX90614, A3144 · ESP32 FreeRTOS dual-core &amp; queue documentation (Espressif ESP-IDF).</li>
+  </ul>
+</section>
+
+<!-- 6 -->
+<section>
+  <h2><span class="num">6</span> Market / Prior-Art References</h2>
+  <p style="margin:0 0 8px;font-size:13.5px;color:var(--muted)">Reviewed to establish that the category exists and to position against it — see the comparison table in Section 1.</p>
+  <ul>
+    <li>Continental — CONTI RipProtect · <a href="https://www.continental-industry.com/en/solutions/conveyor-belt-systems/conveyor-services/digital-solutions/belt-monitoring-systems/products/range-of-products/conti-ripprotect">continental-industry.com</a> — embedded conductive loop rip detection</li>
+    <li>Continental — CONTI MultiProtect / Belt Monitoring Systems · <a href="https://www.continental-industry.com/en/solutions/conveyor-belt-systems/conveyor-services/digital-solutions/belt-monitoring-systems">continental-industry.com</a></li>
+    <li>Becker Mining Systems — Belt Rip Detection System BRS · <a href="https://www.becker-mining.com/en/belt-rip-detection-system-brs">becker-mining.com</a></li>
+    <li>Flexco — Rip Prevent+, AI-powered conveyor monitoring · <a href="https://im-mining.com/2025/11/03/flexco-expands-digital-portfolio-with-rip-prevent-ai-powered-conveyor-monitoring-system/">International Mining</a></li>
+    <li>Fenner Dunlop — Rip Ranger, steel-cord rip detection · <a href="https://www.fennerdunlopemea.com/conveyor-belt/rip-ranger/">fennerdunlopemea.com</a> · Diagnostics &amp; Monitoring · <a href="https://fennerdunlopamericas.com/services/diagnostics/">fennerdunlopamericas.com</a></li>
+    <li>Transco Conveyor Services — Belt Monitoring &amp; Rip Detection · <a href="https://www.transcoconveyorservices.com/products/belt-monitoring-rip-detections">transcoconveyorservices.com</a></li>
+    <li>Carroll Technologies — Conveyor Belt Monitoring &amp; Control in Mines · <a href="https://www.carrolltechnologiesgroup.com/conveyor-belt-monitoring-and-control-in-mines/">carrolltechnologiesgroup.com</a></li>
+  </ul>
+</section>
+
+</div>
+</body>
+</html>
