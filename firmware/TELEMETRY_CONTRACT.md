@@ -1,10 +1,14 @@
-# ConveyorPulse — Wire Contract (firmware v2.1.0)
+# ConveyorPulse — Wire Contract (firmware v2.2.0)
+
+**Canonical.** This file is the single source of truth for the telemetry wire
+format across firmware, backend and frontend. The root `CLAUDE.md` carries only
+a summary and points here — if the two ever disagree, this file wins.
 
 Every message the node sends over the WebSocket (`ws://<ip>:81`), exactly as
-`motor_guard.ino` v2.1.0 emits it. Six message types, all JSON text frames.
+`motor_guard.ino` v2.2.0 emits it. Six message types, all JSON text frames.
 
 The node **never accepts inbound commands** — inbound frames are read and
-discarded by design (N8). This document is one-way: firmware → dashboard.
+discarded by design. This document is one-way: firmware → dashboard.
 
 | `type` | When | Recipient |
 |---|---|---|
@@ -17,6 +21,30 @@ discarded by design (N8). This document is one-way: firmware → dashboard.
 
 ---
 
+## What is fixed, what is not
+
+Settle this before arguing about it mid-build.
+
+- **CONTRACT** (fixed — don't rename, don't restructure, don't assume a
+  different meaning): field names and nesting exactly as written; the
+  `type` / `cause` / `state` / `warning.level` / `warning.channels` enum value
+  sets; data types (floats are single-precision, booleans stay booleans,
+  `t_ms` / `uptime_s` / `seq` are unsigned integers).
+- **ILLUSTRATIVE** (values in the examples below are made up — never hardcode
+  them): all sensor readings, baselines, thresholds and `warn_thresholds`
+  (measured per-motor at boot, read from the wire), and runtime numbers
+  (`loop_hz` depends on the build, `response_us` only appears on a fault).
+- **CONFIGURABLE**: the multiplier factors (`k_current` etc.) and
+  `warning.k_fraction` live in the firmware config block and are echoed on the
+  wire — display them, don't assume them.
+
+**Watch the parent.** `current_mA`, `vib_g` and `temperature_c` appear under
+`metrics` on `TELEMETRY` (window statistics) and under `trigger` on
+`EMERGENCY_TRIP` (raw instantaneous). Same names, different parent, different
+meaning. Never mix them.
+
+---
+
 ## Envelope
 
 `TELEMETRY`, `CALIBRATION_LOCKED` and `EMERGENCY_TRIP` share this envelope.
@@ -25,15 +53,15 @@ discarded by design (N8). This document is one-way: firmware → dashboard.
 ```json
 {
   "node": "conveyor-01",
-  "fw": "2.1.0",
+  "fw": "2.2.0",
   "type": "TELEMETRY",
-  "seq": 412,
-  "t_ms": 103250,
-  "uptime_s": 103,
+  "seq": 1234,
+  "t_ms": 48250,
+  "uptime_s": 48,
   "state": "STEADY_STATE",
-  "loop_hz": 487,
+  "loop_hz": 512,
   "relay_open": false,
-  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.8 }
+  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.80 }
 }
 ```
 
@@ -42,25 +70,25 @@ discarded by design (N8). This document is one-way: firmware → dashboard.
 | `node` | string | `NODE_ID` |
 | `fw` | string | firmware version |
 | `type` | string | see table above |
-| `seq` | uint32 | **[OPT-12]** monotonic, stamped by Core 1 *before* the queue push |
-| `t_ms` | uint32 | `millis()` at the packet, wraps at ~49.7 days |
-| `uptime_s` | uint32 | `t_ms / 1000` |
+| `seq` | uint32 | monotonic, stamped by Core 1 *before* the queue push. **Absent on both dump types** — they don't go through the shared packet path |
+| `t_ms` | uint32 | `millis()` at the packet, wraps at ~49.7 days. **Absent on `HELLO`** (a snapshot, not a stamped event) and on both dump types |
+| `uptime_s` | uint32 | `t_ms / 1000`. Same absences as `t_ms` |
 | `state` | string | `BOOT` · `WAITING_PASS_1` · `CALIBRATING` · `STEADY_STATE` · `TRIPPED` |
 | `loop_hz` | uint16 | Core 1 heartbeat. **0 means the real-time loop died.** Healthy ≈ 300–500 |
 | `relay_open` | bool | `true` = power path open (motor de-energised) |
-| `warning` | object | **[OPT-14]** see below |
+| `warning` | object | advisory tier, see below. Absent on `HELLO` and both dump types |
 
-### `warning` — advisory tier [OPT-14]
+### `warning` — advisory tier
 
 ```json
-"warning": { "level": "ALERT", "channels": ["CURRENT", "TEMPERATURE"], "k_fraction": 0.8 }
+"warning": { "level": "ALERT", "channels": ["CURRENT", "TEMPERATURE"], "k_fraction": 0.80 }
 ```
 
 | Field | Type | Values |
 |---|---|---|
 | `level` | string | `NONE` · `ALERT` · `TRIP` |
 | `channels` | string[] | any of `CURRENT` `VIBRATION` `TEMPERATURE` `ROTATION`; `[]` when level is `NONE` |
-| `k_fraction` | float | `K_WARN_FRACTION`, currently `0.8` |
+| `k_fraction` | float | `K_WARN_FRACTION`, currently `0.80`, echoed so the frontend never hardcodes it |
 
 - `ALERT` = a raw sample crossed 80 % of a trip threshold during the last
   250 ms window. **It is a report, not an action** — the relay is untouched.
@@ -81,25 +109,25 @@ immediately. **No envelope** — no `t_ms`, no `uptime_s`, no `warning` object.
 ```json
 {
   "node": "conveyor-01",
-  "fw": "2.1.0",
+  "fw": "2.2.0",
   "type": "HELLO",
   "state": "STEADY_STATE",
   "calibrated": true,
   "relay_open": false,
-  "loop_hz": 487,
-  "seq": 412,
-  "rpm_cv_pct": 1.83,
+  "loop_hz": 511,
+  "seq": 1234,
+  "rpm_cv_pct": 1.8,
   "thresholds": {
-    "current_mA": 1488.375,
-    "vib_g": 2.58,
-    "temperature_c": 66.2,
-    "period_ms": 500
+    "current_mA": 1410.67,
+    "vib_g": 2.5682,
+    "temperature_c": 64.40,
+    "period_ms": 1280
   },
   "warn_thresholds": {
-    "current_mA": 1190.7,
-    "vib_g": 2.064,
-    "temperature_c": 52.96,
-    "period_ms": 400
+    "current_mA": 1128.54,
+    "vib_g": 2.1546,
+    "temperature_c": 51.52,
+    "period_ms": 1024
   }
 }
 ```
@@ -107,7 +135,11 @@ immediately. **No envelope** — no `t_ms`, no `uptime_s`, no `warning` object.
 - `seq` is the **current** counter value, not a packet number — use it as the
   baseline so the first real packet you receive isn't mistaken for a gap.
 - `thresholds` and `warn_thresholds` are present **only if `calibrated` is
-  true**. Before calibration lock, both keys are absent entirely.
+  true**. Before calibration lock, both keys are absent entirely — check
+  `calibrated` before trusting either.
+- Together with `CALIBRATION_LOCKED`, this is the only frame that carries
+  thresholds. Cache them client-side on receipt; they never repeat on the
+  normal stream.
 
 ---
 
@@ -116,21 +148,21 @@ immediately. **No envelope** — no `t_ms`, no `uptime_s`, no `warning` object.
 ```json
 {
   "node": "conveyor-01",
-  "fw": "2.1.0",
+  "fw": "2.2.0",
   "type": "TELEMETRY",
-  "seq": 413,
-  "t_ms": 103500,
-  "uptime_s": 103,
+  "seq": 1234,
+  "t_ms": 48250,
+  "uptime_s": 48,
   "state": "STEADY_STATE",
-  "loop_hz": 487,
+  "loop_hz": 512,
   "relay_open": false,
-  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.8 },
+  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.80 },
   "metrics": {
-    "current_mA": 862.4,
-    "vib_rms_g": 0.091,
-    "temperature_c": 34.7,
-    "rpm": 149.6,
-    "rpm_cv_pct": 1.83
+    "current_mA": 812.44,
+    "vib_rms_g": 0.0714,
+    "temperature_c": 41.19,
+    "rpm": 58.62,
+    "rpm_cv_pct": 1.8
   },
   "queue_drops": 0
 }
@@ -139,10 +171,10 @@ immediately. **No envelope** — no `t_ms`, no `uptime_s`, no `warning` object.
 | Field | Type | Meaning |
 |---|---|---|
 | `metrics.current_mA` | float | window **MEAN**, mA, absolute value |
-| `metrics.vib_rms_g` | float | window **TRUE RMS**, g — never a mean (I2) |
+| `metrics.vib_rms_g` | float | window **TRUE RMS**, g — never a mean |
 | `metrics.temperature_c` | float | window **MEAN**, °C |
 | `metrics.rpm` | float | from the most recent shaft period |
-| `metrics.rpm_cv_pct` | float | **[OPT-13]** coefficient of variation (stddev/mean) of the last 8 shaft periods, in % |
+| `metrics.rpm_cv_pct` | float | coefficient of variation (stddev/mean) of the last 8 shaft periods, in % |
 | `queue_drops` | uint16 | cumulative packets Core 1 could not queue (saturates at 65535) |
 
 **These are window statistics, not trip inputs.** The trip decision uses raw
@@ -152,6 +184,10 @@ per-loop values; never reconstruct thresholds from these numbers.
 least 3 shaft periods have been measured since calibration lock. Rising CV at a
 steady mean RPM is the belt-slip / bearing-wear signature; the stall trip is the
 emergency backstop that fires much later.
+
+The DS18B20 needs ~750 ms for a 12-bit conversion — slower than the 250 ms
+telemetry cadence — so `temperature_c` will not visibly step on every packet.
+That is the sensor, not a bug.
 
 ### Reading `seq` and `queue_drops` together
 
@@ -168,33 +204,33 @@ emergency backstop that fires much later.
 ```json
 {
   "node": "conveyor-01",
-  "fw": "2.1.0",
+  "fw": "2.2.0",
   "type": "CALIBRATION_LOCKED",
   "seq": 1,
-  "t_ms": 4820,
-  "uptime_s": 4,
+  "t_ms": 3184,
+  "uptime_s": 3,
   "state": "STEADY_STATE",
-  "loop_hz": 0,
+  "loop_hz": 498,
   "relay_open": false,
-  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.8 },
+  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.80 },
   "baseline": {
-    "current_mA": 850.5,
-    "vib_g": 0.08,
-    "temperature_c": 31.2,
-    "period_ms": 400,
-    "rpm": 150.0
+    "current_mA": 806.10,
+    "vib_g": 0.0682,
+    "temperature_c": 29.40,
+    "period_ms": 1024,
+    "rpm": 58.59
   },
   "thresholds": {
-    "current_mA": 1488.375,
-    "vib_g": 2.58,
-    "temperature_c": 66.2,
-    "period_ms": 500
+    "current_mA": 1410.67,
+    "vib_g": 2.5682,
+    "temperature_c": 64.40,
+    "period_ms": 1280
   },
   "warn_thresholds": {
-    "current_mA": 1190.7,
-    "vib_g": 2.064,
-    "temperature_c": 52.96,
-    "period_ms": 400
+    "current_mA": 1128.54,
+    "vib_g": 2.1546,
+    "temperature_c": 51.52,
+    "period_ms": 1024
   },
   "factors": {
     "k_current": 1.75,
@@ -206,10 +242,12 @@ emergency backstop that fires much later.
 ```
 
 - `state` reads `STEADY_STATE` — the packet is built as the transition happens.
-- `loop_hz` is often `0` here: the first heartbeat window has not closed yet.
+- `loop_hz` may read low or `0` here: the first heartbeat window has not
+  necessarily closed yet.
 - `thresholds` are derived from **this motor's** measured baseline, never
-  hardcoded. `warn_thresholds` are `thresholds × 0.8` **[OPT-14]** — the same
-  numbers the dashboard should draw as the amber line on each gauge.
+  hardcoded. `warn_thresholds` are `thresholds × 0.80` — the same numbers the
+  dashboard should draw as the amber line on each gauge, with `thresholds` as
+  the red line.
 - `warn_thresholds.period_ms` is an integer (truncated, not rounded).
 
 ---
@@ -218,36 +256,36 @@ emergency backstop that fires much later.
 
 **Sent twice, deliberately** — once from the 1-slot trip mailbox, once on the
 normal telemetry stream. Both copies are byte-identical, including `seq`.
-Deduplicate on `type` + `t_ms` (or on `seq`).
+Deduplicate on `seq` (or on `type` + `t_ms`).
 
 ```json
 {
   "node": "conveyor-01",
-  "fw": "2.1.0",
+  "fw": "2.2.0",
   "type": "EMERGENCY_TRIP",
-  "seq": 414,
-  "t_ms": 103612,
-  "uptime_s": 103,
+  "seq": 1235,
+  "t_ms": 61903,
+  "uptime_s": 61,
   "state": "TRIPPED",
-  "loop_hz": 487,
+  "loop_hz": 509,
   "relay_open": true,
-  "warning": { "level": "TRIP", "channels": ["CURRENT"], "k_fraction": 0.8 },
+  "warning": { "level": "TRIP", "channels": ["CURRENT"], "k_fraction": 0.80 },
   "cause": "OVERCURRENT",
   "trigger": {
-    "current_mA": 1602.8,
-    "vib_g": 0.12,
-    "temperature_c": 35.1,
-    "rpm": 148.9,
-    "rpm_cv_pct": 4.62
+    "current_mA": 1687.20,
+    "vib_g": 0.0931,
+    "temperature_c": 43.88,
+    "rpm": 41.30,
+    "rpm_cv_pct": 2.4
   },
   "thresholds": {
-    "current_mA": 1488.375,
-    "vib_g": 2.58,
-    "temperature_c": 66.2,
-    "period_ms": 500
+    "current_mA": 1410.67,
+    "vib_g": 2.5682,
+    "temperature_c": 64.40,
+    "period_ms": 1280
   },
-  "response_us": 1180,
-  "confirm_mA": 0.4,
+  "response_us": 1842,
+  "confirm_mA": 0.42,
   "cutoff_verified": true,
   "post_capture_ms": 1000
 }
@@ -257,11 +295,18 @@ Deduplicate on `type` + `t_ms` (or on `seq`).
 |---|---|---|
 | `cause` | string | `OVERCURRENT` · `VIBRATION` · `OVERTEMPERATURE` · `ROTATION_STALL` · `SENSOR_FAILURE` · `CALIBRATION_TIMEOUT` · `NONE` |
 | `trigger.*` | float | the **RAW instantaneous** values that caused the trip — never window averages |
-| `trigger.rpm_cv_pct` | float | **[OPT-13]** jitter over the last completed window, i.e. how unstable rotation was going *into* the trip |
+| `trigger.rpm_cv_pct` | float | jitter over the last completed window, i.e. how unstable rotation was going *into* the trip |
 | `response_us` | uint32 | **measured** µs from sample instant to contacts commanded open — an observation, not a claim |
 | `confirm_mA` | float | INA219 read 2 ms **after** the cutoff. `-1` = sensor unreadable |
 | `cutoff_verified` | bool | `confirm_mA >= 0 && confirm_mA < 50 mA`. **`false` means the contacts may be welded and the machine may still be live** |
-| `post_capture_ms` | uint32 | **[OPT-15]** how much post-event data to expect (`POSTTRIP_CAPACITY × POSTTRIP_SAMPLE_MS`, currently 1000 ms). If no `POSTTRIP_DUMP` follows, it is visibly missing rather than ambiguous |
+| `post_capture_ms` | uint32 | how much post-event data to expect (`POSTTRIP_CAPACITY × POSTTRIP_SAMPLE_MS`, currently 1000 ms). If no `POSTTRIP_DUMP` follows, it is visibly missing rather than ambiguous |
+
+By the time this frame is serialized the relay has already opened — the packet
+reports history, it does not cause the cutoff.
+
+`cutoff_verified: false` is a **more severe UI state than a normal trip** and
+should look different: a distinct alarm colour and a persistent banner, not just
+another red trip card. It is a hardware failure, not a fault the rig handled.
 
 `warning.channels` on a trip carries the single bit matching `cause`, so the
 dashboard can render advisory → trip on one axis.
@@ -275,7 +320,7 @@ before any threshold existed, which is the fail-safe working as designed.
 ## 5. `BLACKBOX_DUMP` — the 2.0 s before the trip
 
 Chunked, `ceil(count / 25)` frames, ~10 ms apart. **No envelope** — no `fw`,
-no `seq`, no `warning`.
+no `seq`, no `t_ms`/`uptime_s`, no `warning`.
 
 ```json
 {
@@ -286,9 +331,9 @@ no `seq`, no `warning`.
   "interval_ms": 20,
   "columns": ["t_ms", "current_mA", "vib_g", "temperature_c"],
   "samples": [
-    [101632, 851.2, 0.08, 34.6],
-    [101652, 848.7, 0.09, 34.6],
-    [101672, 903.4, 0.11, 34.7]
+    [59920, 809.11, 0.070, 43.1],
+    [59940, 815.63, 0.072, 43.1],
+    [59960, 848.20, 0.079, 43.2]
   ]
 }
 ```
@@ -305,13 +350,17 @@ no `seq`, no `warning`.
   trip so it is never overwritten.
 - Rows are raw per-loop values, not window statistics.
 - Sample spacing is *nominal*: use each row's own `t_ms`, not `index × 20`.
+- Buffer every chunk by its `chunk` index before rendering — arrival order is
+  not guaranteed on a lossy link.
 
 ---
 
-## 6. `POSTTRIP_DUMP` — the 1.0 s after the trip **[OPT-15]**
+## 6. `POSTTRIP_DUMP` — the 1.0 s after the trip
 
 Identical shape to `BLACKBOX_DUMP`, same columns and cadence, so the two splice
 into one continuous trace across the instant of cutoff. 50 samples → 2 chunks.
+It is a **separate** chunk stream, not a continuation of the black box: buffer
+the two independently, each to its own `chunks` total.
 
 ```json
 {
@@ -322,9 +371,9 @@ into one continuous trace across the instant of cutoff. 50 samples → 2 chunks.
   "interval_ms": 20,
   "columns": ["t_ms", "current_mA", "vib_g", "temperature_c"],
   "samples": [
-    [103632, 41.7, 0.44, 35.1],
-    [103652, 3.2,  0.31, 35.1],
-    [103672, 0.4,  0.22, 35.1]
+    [61903, 1680.40, 0.09, 43.9],
+    [61923, 210.70,  0.06, 43.8],
+    [61943, 0.40,    0.04, 43.8]
   ]
 }
 ```
@@ -355,6 +404,13 @@ After a trip the node publishes **no more `TELEMETRY` packets**. `ST_TRIPPED` is
 latched and recovery requires a power cycle — a dashboard that waits for the
 stream to resume waits forever. Treat the trip packet as the last word until the
 socket drops and a fresh `HELLO` arrives.
+
+A fresh `EMERGENCY_TRIP` invalidates any earlier replay still being assembled —
+clear both dump buffers when one arrives.
+
+There is no shared trip ID yet. `EMERGENCY_TRIP`, its `BLACKBOX_DUMP` and its
+`POSTTRIP_DUMP` are pairable only by `t_ms` proximity, and the dumps carry
+`t_ms` only inside their `samples` rows.
 
 ---
 

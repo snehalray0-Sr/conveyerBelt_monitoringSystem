@@ -1,11 +1,8 @@
-# ConveyorPulse — Project Context (SIH26008)
+# ConveyorPulse — Project Context (SIH26008) — firmware v2.2.0
 
 ## Response conventions
-- Default to plain text/markdown explanations in chat — do not create HTML files, 
-  artifacts, or other output files unless I explicitly ask for one (e.g. "make a file", 
-  "save this as").
-- Keep answers concise. Don't restate my question, don't add unnecessary preamble/summary 
-  sections, don't over-explain unless I ask for depth.
+- Default to plain text/markdown explanations in chat — do not create HTML files, artifacts, or other output files unless I explicitly ask for one (e.g. "make a file", "save this as").
+- Keep answers concise. Don't restate my question, don't add unnecessary preamble/summary sections, don't over-explain unless I ask for depth.
 
 ## Overview
 - Event: Smart India Hackathon 2026 — Problem Statement SIH26008 (Belt Joint Rupture and Conveyor Belt Damages in Iron Ore Mining, Ministry of Steel / NMDC)
@@ -15,19 +12,22 @@
 ## Repo structure
 ```
 conveyorpulse/
-├── CLAUDE.md              # root — architecture, telemetry contract, glossary
+├── CLAUDE.md              # root — architecture, glossary, contract summary
 ├── firmware/
-│   ├── CLAUDE.md          # firmware-specific conventions, state machine notes TBD(rest to be  decided as we go)
+│   ├── CLAUDE.md          # firmware-specific conventions, non-negotiables, pin map
+│   ├── TELEMETRY_CONTRACT.md  # CANONICAL wire contract — all three teams implement against this
+│   ├── EXECUTION_FLOW.txt
+│   └── motor_guard/       # motor_guard.ino
 ├── backend/
 │   ├── CLAUDE.md          # backend-specific conventions
 │   └── src/               # Node.js + Express + ws
 ├── frontend/
 │   ├── CLAUDE.md          # frontend-specific conventions
-│   └── src/               # React — other libraries TBD
+│   └── src/               # React + Vite + TypeScript
 └── docs/
     └── pitch.md           # narrative + objection handling
 ```
-Ownership split (6 people): 1–2 per folder (firmware, backend, frontend). `docs/` is low-traffic, anyone touches it as needed. Each subfolder's `CLAUDE.md` should stay scoped to that module — schema/contract/glossary stuff that's shared across all three lives only in the root `CLAUDE.md`, not duplicated.
+Ownership split (6 people): 1–2 per folder (firmware, backend, frontend). `docs/` is low-traffic, anyone touches it as needed. Each subfolder's `CLAUDE.md` stays scoped to that module. Anything shared across all three has exactly one home and is never duplicated: architecture and the glossary live here in the root `CLAUDE.md`; the wire contract lives in `firmware/TELEMETRY_CONTRACT.md`. It sits under `firmware/` because firmware is what emits the frames, but backend and frontend implement against it too — so treat it as a shared document, not firmware's private file, and don't re-document fields anywhere else.
 
 ## Hardware (finalized)
 | Component | Purpose | Interface |
@@ -35,7 +35,7 @@ Ownership split (6 people): 1–2 per folder (firmware, backend, frontend). `doc
 | ESP32 DevKit V1 (dual-core) | Main MCU, FreeRTOS | — |
 | INA219 | DC current sensing | I2C — chosen over ACS712/SCT013/ZMCT103C since the motor is DC and current transformers can't sense DC (no changing flux) |
 | MPU6050 (or ADXL345) | Vibration | I2C, mounted on the idler pulley's stationary bearing housing, not the spinning shaft — mechanically decoupled from the motor (only connected via the belt), so vibration here reads roller/belt wear with less motor-noise bleed-through |
-| DS18B20 | Motor casing temperature | 1-Wire, single GPIO — a contact probe seated in a small drilled boss in the motor end-bell, not a non-contact read. 12-bit conversion takes ~750 ms, so firmware polls it with a non-blocking two-phase request/read cycle, never a delay() |
+| DS18B20 | Motor casing temperature | 1-Wire, single GPIO (4.7 kΩ pull-up to 3.3V) — a contact probe seated in a small drilled boss in the motor end-bell, not a non-contact read. 12-bit conversion takes ~750 ms, so firmware polls it with a non-blocking two-phase request/read cycle, never a `delay()`. Replaced the MLX90614 IR sensor; there is no second I2C bus any more |
 | A3144 Hall sensor + passive magnet | Rotation/splice timing | GPIO interrupt, fires once per belt revolution |
 | Relay module | Hard power cutoff | GPIO, wired upstream of INA219 in the power path: 12V(+) → Relay → INA219 → Motor → Supply(-). The motor runs at one fixed speed, so there's no driver/H-bridge stage — the relay is the only switching element between supply and motor. INA219 logic power (VCC/GND) is permanent and independent of the relay, so a post-trip ~0A reading is an independent confirmation the cutoff worked |
 | Buck converter (e.g. LM2596) | Steps 12V down to 5V for the ESP32 | Taps the 12V rail upstream of the relay — deliberately unswitched, so the MCU (and the safety loop that commands the relay) stays powered through a trip |
@@ -48,177 +48,194 @@ One motor, one node, in this build — no second motor or multi-node fan-out is 
 ## Software architecture — dual-core, true parallel execution
 Core 1 and Core 0 are physically separate cores with no scheduler interleaving between them; only Core 0 time-shares with the WiFi stack.
 
-### Core 1 — Safety & Real-Time Loop (priority 3)
-State machine: `BOOT → WAITING_PASS_1 (10s watchdog) → PASS_1 (t1, begin baseline accumulation) → CALIBRATING → PASS_2 (t2, T_nominal = t2 − t1) → STEADY_STATE`.
+- **Core 1 — `safetyTask`, priority 3** — sensing, calibration, trip decision, black box.
+- **Core 0 — `networkTask`, priority 1** — WiFi, WebSocket, JSON serialization, broadcast.
+- `loop() { vTaskDelete(NULL); }` — the Arduino `loopTask` deletes itself at first entry, so Core 1 is dedicated to `safetyTask` and nothing can steal cycles from the real-time path.
+
+### Boot order — `setup()` (order is load-bearing, do not reorder)
+1. `pinMode(PIN_RELAY, OUTPUT)` driven to RUN — **the literal first statement on boot**, before serial, buses or sensors. Nothing else runs until the power path is in a known state.
+2. `Wire.begin()` @ **400 kHz** — the single I2C bus, INA219 + MPU6050. The DS18B20 is 1-Wire on its own GPIO, so there is no second bus to bring up.
+3. `begin()` all three sensors.
+4. **Fail-safe halt:** if *any* `begin()` fails → `assertCutoff()`, LED blinks a fault pattern, motor halted, no state machine, no network. A rig that can't see is a rig that doesn't run.
+
+### Core 1 state machine
+`ST_BOOT → ST_WAITING_PASS_1 → (PASS 1 ISR) → ST_CALIBRATING → (PASS 2 lock) → ST_STEADY_STATE → [ST_TRIPPED]`
+
+| State | What happens | Failure path |
+|---|---|---|
+| `ST_BOOT` | 500 ms inrush blanking (startup current surge must not read as a fault); capture `Temp_start`; `hallReset()` | — |
+| `ST_WAITING_PASS_1` | 10 s wide watchdog armed; fast sampling runs but **no telemetry is queued yet** | watchdog expiry → `executeTrip(SENSOR_FAILURE)` |
+| PASS 1 (ISR) | inside `portMUX`: `count++`, `t1 = stamp`; reset `calCurrent` / `calVib` accumulators | — |
+| `ST_CALIBRATING` | 10 s watchdog re-armed; `calCurrent.add(mA)` and `calVib.add(g)` on every pass | watchdog expiry → `executeTrip(CALIBRATION_TIMEOUT)` |
+| PASS 2 — **calibration lock** | `T_nominal = t2 − t1`; derive trip thresholds; derive warn band = trip × 0.80; `periodTracker.reset()`, `warnSticky = 0`; `g_calibrated = true` (write-once lock), LED solid; `p.seq = nextSeq()` stamped *before* the push; `queuePush(CALIBRATION_LOCKED)` | — |
+| `ST_STEADY_STATE` | the fast loop below | any raw threshold crossed → `executeTrip(...)` |
+| `ST_TRIPPED` | latched, power-cycle only | — |
 
 Thresholds are computed as multiples/offsets of this motor's own measured baseline, not hardcoded constants:
 - `T_thresh = T_nominal × 1.25`
 - `I_thresh = I_avg × 1.75`
 - `a_thresh = a_avg + 2.5g`
 - `Temp_thresh = Temp_start + 35.0°C`
+- `warn_thresh = trip_thresh × 0.80` (`K_WARN_FRACTION`)
 
-Steady-state loop (non-blocking, as fast as possible):
-- Read INA219 current, MPU6050 vibration, DS18B20 temp (the DS18B20 read is a non-blocking two-phase request/read cycle since a 12-bit conversion takes ~750ms).
-- Safety check always uses the **raw instantaneous** value from that pass — never an averaged/RMS value, which would dilute a real spike below threshold.
-- Any value ≥ threshold → relay GPIO set HIGH **before** anything else, buzzer/LED, then an `EMERGENCY_TRIP` packet is queued immediately, bypassing the normal 250ms schedule. Relay behavior must never depend on queue/network state.
-- Stall/breakage: never check timing inside the Hall ISR itself (an absent event can't be caught there). ISR only records `last_pulse_time`; a separate periodic watchdog task checks `now() - last_pulse_time > T_thresh`.
-- CRITICAL state = logical OR across independent fault sources (stall, overcurrent, overtemp, excess vibration), each vs. its own threshold — any one alone trips the cutoff.
+### `ST_STEADY_STATE` fast loop (~500 Hz, non-blocking)
+- `sampleUs = micros()` at the top of the pass — this is what `response_us` is measured against.
+- INA219 raw mA — every pass.
+- MPU6050 `|‖a‖/g − 1.0|` raw g — every pass.
+- DS18B20 raw °C — non-blocking two-phase request/read; a 12-bit conversion takes ~750 ms, so the loop issues the request and comes back for the value later. Never a `delay()`, never a blocking read.
+- Hall: `hallSnapshot()` → `periodTracker.push()`.
+- Black box: `blackBoxPush()` every 20 ms → 100 samples / 2.0 s of pre-incident history.
+- **Sensor integrity:** `sensorFaults >= 5` consecutive → `executeTrip(SENSOR_FAILURE)`.
+- Heartbeat: `loopsThisWindow++`, reported as `loop_hz` in every packet.
+- Yield: `vTaskDelay(1)` — one tick, feeds the Task Watchdog without meaningfully slowing the loop.
+
+#### Raw threshold evaluation — the trip decision
+Evaluates **RAW instantaneous** values from *this* pass; never an averaged/RMS value, which would dilute a real spike below threshold.
+- `mA >= I_thresh` → `OVERCURRENT`
+- `vib_g >= a_thresh` → `VIBRATION`
+- `°C >= Temp_thresh` → `OVERTEMPERATURE`
+- `(now − lastPassMs) >= T_thresh` → `ROTATION_STALL`
+
+CRITICAL = logical OR across these independent sources; any one alone trips the cutoff.
+
+Stall detection is never done inside the Hall ISR — an *absent* event can't be caught there. The ISR only records the timestamp; the fast loop does the elapsed-time comparison.
+
+#### `executeTrip()` — exact order, do not reorder
+1. `assertCutoff()` — **FIRST**, `PIN_RELAY = HIGH`. Nothing runs before it.
+2. `response_us = micros() − sampleUs` (a *measured* observation, not a claim).
+3. `g_bbFrozen = true` — freeze the pre-incident buffer so it can't be overwritten.
+4. `g_state = ST_TRIPPED`.
+5. Read `confirm_mA` to verify the 0 A cutoff.
+6. `p.seq = nextSeq()` — stamped **once**, so both copies of the packet share it.
+7. `warn_level = TRIP`.
+8. `xQueueOverwrite(qTrip)` — the 1-slot mailbox copy.
+9. `queuePush(..., timeout 0)` — the normal-stream copy (deliberately duplicated; see wire contract).
+10. `bbDumpPending = true`.
+
+Relay behaviour must never depend on queue or network state — by the time anything is serialized, the contacts are already open.
+
+#### `ST_TRIPPED` — latched
+- `assertCutoff()` is re-asserted **every pass**, forever.
+- Post-event black box: `while (!g_pbFrozen)` → `postBoxPush()` every 20 ms (50 points / 1.0 s), `vTaskDelay(1)` between pushes (one tick, *not* 50 ms); when the buffer fills → `__sync_synchronize()` then `g_pbFrozen = true`, which is what unblocks Core 0's `POSTTRIP_DUMP`. After that, `vTaskDelay(50 ms)` lockdown idle.
+- HARD LOCK — recovery is a power cycle. **No `TELEMETRY` is published after a trip.**
+
+### Warning tier — advisory only, never touches the relay
+- Every steady-state pass: `warnSticky |= evaluateWarnings(RAW values)` against `0.80 ×` each trip threshold (current, vibration, temperature, elapsed period).
+- Sticky across the 250 ms window; cleared **only** when that window's `TELEMETRY` packet is built (`warn_flags = warnSticky; warnSticky = 0`).
+- Purely a report: never sets a GPIO, never blocks, logically separate from the trip decision. `warning.level = "TRIP"` is reserved for `EMERGENCY_TRIP` itself.
+- The web layer owns what to *do* with a warning (banner, colour, notification) — firmware only states what it saw.
+
+### Rotation jitter (`rpm_cv_pct`) — predictive, never trips
+- `periodTracker` keeps the last 8 shaft periods and reports their coefficient of variation (stddev/mean) as a percentage — the belt-slip/bearing-wear signature, rising well before a hard stall. Reads 0 until at least 3 periods have been measured since calibration lock.
+- This number **never** feeds the trip decision — `ROTATION_STALL` is decided purely on `now − lastPassMs` vs `T_thresh`. `rpm_cv_pct` is the earlier-warning companion signal, not a replacement.
 
 ### 250ms telemetry averaging (separate from the safety check)
+- Accumulate every pass: `accCurrent`, `accVib` (RMS), `accTemp`.
 - Current & temperature: simple running mean (steady/slow-drifting signals).
 - Vibration: **must** be RMS (square samples → average → sqrt), never a plain mean or a single instantaneous snapshot — a mean cancels toward zero and one sample can land on a near-zero point of the oscillation regardless of real severity.
-- Both patterns: `add(sample)` every fast loop pass; once per 250ms, read out mean()/rms() **first**, then reset (reversing the order reports zero every time).
+- Every 250 ms, in **exactly** this order:
+  1. `rpm_cv_pct = periodTracker.cvPercent()`
+  2. `p.seq = nextSeq()`
+  3. `warn_flags = warnSticky; warnSticky = 0`
+  4. **Read FIRST**: `mean()`, `rms()`, `mean()`
+  5. **THEN** reset the accumulators (reversing 4 and 5 reports zero every time)
+  6. `queuePush(TELEMETRY, timeout 0)`
+- Every enveloped packet (`TELEMETRY`, `CALIBRATION_LOCKED`, `EMERGENCY_TRIP`) is stamped with a monotonic `seq` **before** the queue push — it's the packet's identity, not a byte offset.
 
-### Core 1 → Core 0 queue
-- FreeRTOS queue, fixed-size struct per slot (current + vibration + temp + timestamp as one atomic unit).
+### Core 1 → Core 0 queues
+- FreeRTOS queues, fixed-size struct per slot (current + vibration + temp + timestamp as one atomic unit).
 - `xQueueSend` from Core 1 uses a **0 timeout**, non-negotiable — a blocking send would stall the real-time loop if Core 0 ever stalls (e.g. mid-WiFi-reconnect). Losing one packet is fine; Core 1 ever waiting is not.
-- Core 0's `xQueueReceive` blocks (sleeps) until a packet arrives — not polling.
+- Core 0's `xQueueReceive` blocks (sleeps at 0% CPU) until a packet arrives — not polling.
+- The trip mailbox (`xQueueOverwrite`, 1 slot) is drained by Core 0 unconditionally, first, ahead of the normal telemetry queue every iteration — that's the "sent twice" mechanism: once from the mailbox, once when that same packet also rides the normal stream.
 
 ### Core 0 — Network Task (priority 1)
-Connects WiFi → WebSocket, dequeues packets, serializes to JSON (ArduinoJson), broadcasts to the dashboard.
+Boot: `WiFi.begin(STA)` with a **15 s timeout** → **STA mode** (`ws://<ip>:81`) or **SoftAP fallback** (`ws://192.168.4.1:81`). Then `webSocket.begin()`; on each client CONNECT, send `HELLO` (carrying `seq`, `thresholds`, `warn_thresholds`, `rpm_cv_pct`) to that client only.
 
-## Telemetry JSON Contract (canonical — firmware ↔ backend ↔ frontend)
-All message types share `node`, `fw`, `type`, `state`, `loop_hz`, `relay_open`. `type` is what every consumer should switch on. `t_ms`/`uptime_s`/`seq`/`warning` are also common, but each has one exception — see the table.
+Event loop, strictly in this order:
+1. `qTrip` `receive(0)` — drained **first, unconditionally**.
+2. if `bbDumpPending` → `BLACKBOX_DUMP` (pre-incident ring, 4 chunks × 25 rows).
+3. if `bbSent && !pbSent && g_pbFrozen` → `POSTTRIP_DUMP` — gated on the freeze flag, so the decay curve that proves the 0 A cutoff is never sent half-filled.
+4. `qTelemetry` `receive(10 ms)` — blocks/sleeps at 0% CPU, wakes on a packet.
 
-### Common fields
-| Field | Type | Meaning |
+Serializes to JSON (ArduinoJson) and broadcasts.
+
+## Telemetry JSON Contract — summary
+
+**The full contract lives in [`firmware/TELEMETRY_CONTRACT.md`](firmware/TELEMETRY_CONTRACT.md).**
+That file is canonical: every field, type, example frame and parsing gotcha. It
+is the one both backend and frontend implement against, and if it ever disagrees
+with this summary, it wins. What follows is only enough to orient someone
+reading this document.
+
+Every message is JSON text over `ws://<ip>:81`. Six message types. The node
+**never accepts inbound commands** — inbound frames are read and discarded by
+design; the contract is one-way, firmware → dashboard. `type` is what every
+consumer switches on.
+
+| `type` | When | Recipient |
 |---|---|---|
-| `node` | string | Node identifier, e.g. `"conveyor-01"` |
-| `fw` | string | Firmware version |
-| `type` | string | `TELEMETRY` · `CALIBRATION_LOCKED` · `EMERGENCY_TRIP` · `BLACKBOX_DUMP` · `POSTTRIP_DUMP` · `HELLO` |
-| `t_ms` | uint32 | Device `millis()` at capture. Wraps at ~49.7 days — treat as relative, not wall clock. **Absent on `HELLO`** (a snapshot, not a stamped event) and on both dump types |
-| `uptime_s` | uint32 | Seconds since boot. Same absences as `t_ms` |
-| `state` | string | `BOOT` · `WAITING_PASS_1` · `CALIBRATING` · `STEADY_STATE` · `TRIPPED` |
-| `loop_hz` | uint16 | Core 1 heartbeat. Zero or stale means the real-time loop died — surface this prominently |
-| `relay_open` | bool | Firmware's belief about the contactor |
-| `seq` | uint32 | Monotonic, stamped by Core 1 before every queue push. A gap in `seq` at the dashboard means a lost packet — pair with `queue_drops` to tell whether Core 0 fell behind (`queue_drops` rising) or the link lost it (`queue_drops` flat). **Absent on `BLACKBOX_DUMP`/`POSTTRIP_DUMP`** — they don't go through the same packet path |
-| `warning` | object | `{ level, channels[], k_fraction }` — advisory tier, present on `TELEMETRY`/`CALIBRATION_LOCKED`/`EMERGENCY_TRIP` only. `level` is `NONE`/`ALERT`/`TRIP`; `channels` is any of `CURRENT`/`VIBRATION`/`TEMPERATURE`/`ROTATION`; `k_fraction` is the advisory fraction (0.80) of the trip threshold, echoed so the frontend never hardcodes it. Reporting only — never implies relay state by itself |
+| `HELLO` | once, on each client connect | that client only (`sendTXT`, not broadcast) |
+| `TELEMETRY` | every 250ms in `STEADY_STATE` | broadcast |
+| `CALIBRATION_LOCKED` | once, at the second magnet pass | broadcast |
+| `EMERGENCY_TRIP` | once per trip, but **sent twice** — dedupe on `seq` | broadcast |
+| `BLACKBOX_DUMP` | after a trip, chunked — the 2.0s before | broadcast |
+| `POSTTRIP_DUMP` | ~1s after a trip, chunked — the 1.0s after | broadcast |
 
-### Contract stability, so the team doesn't argue about it mid-build
-- **CONTRACT** (fixed — don't rename, don't restructure, don't assume a different meaning): field names and nesting exactly as written — note `current_mA` sits under `metrics` on `TELEMETRY` but under `trigger` on `EMERGENCY_TRIP`, same name, different parent, different meaning; the `type`/`cause`/`state`/`warning.level`/`warning.channels` enum value sets above; data types (floats stay floats, booleans stay booleans, `t_ms`/`uptime_s`/`seq` are unsigned integers).
-- **ILLUSTRATIVE** (values shown in examples are made up — don't hardcode them): sensor readings (current, vibration, temperature, rpm, rpm_cv_pct — live, different every frame), baselines/thresholds (measured per-motor at boot, read from the wire, never hardcoded), runtime timestamps (`loop_hz` depends on the build, `response_us` only appears on a fault).
-- **CONFIGURABLE**: multiplier factors (`k_current` etc.) and `warning.k_fraction` are set in the firmware config block and echoed on the wire — display them, don't assume them.
+The handful of rules the rest of this document depends on:
 
-**`TELEMETRY`** — every 250ms, normal cadence.
-```json
-{
-  "node": "conveyor-01", "fw": "2.2.0", "type": "TELEMETRY",
-  "seq": 1234, "t_ms": 48250, "uptime_s": 48, "state": "STEADY_STATE",
-  "loop_hz": 512, "relay_open": false,
-  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.80 },
-  "metrics": {
-    "current_mA": 812.44,   // mean over the 250ms window
-    "vib_rms_g": 0.0714,    // TRUE RMS over the window
-    "temperature_c": 41.19, // mean over the window
-    "rpm": 58.62,
-    "rpm_cv_pct": 1.8       // coefficient of variation of the last 8 shaft periods, %; jitter only, never trips
-  },
-  "queue_drops": 0          // non-zero = Core 0 fell behind; Core 1 unaffected
-}
-```
-`current_mA`/`temperature_c`/`vib_rms_g` are window statistics, **not** what the safety check evaluates — the safety engine runs on raw instantaneous values on Core 1, this packet is telemetry only.
+- `TELEMETRY`, `CALIBRATION_LOCKED` and `EMERGENCY_TRIP` share a common
+  envelope (`node`, `fw`, `type`, `seq`, `t_ms`, `uptime_s`, `state`,
+  `loop_hz`, `relay_open`, `warning`). `HELLO` and the two dump types do not —
+  each is its own literal shape.
+- `warning.level` is `NONE` · `ALERT` · `TRIP`, with `channels` drawn from
+  `CURRENT` · `VIBRATION` · `TEMPERATURE` · `ROTATION`. `ALERT` is **report
+  only** — the relay is never touched by it. `TRIP` appears only on
+  `EMERGENCY_TRIP`.
+- `HELLO` and `CALIBRATION_LOCKED` are the **only** frames carrying
+  `thresholds` / `warn_thresholds`. Cache them on receipt; they never repeat.
+  Both keys are absent, not zeroed, until `calibrated` is true.
+- `relay_open: true` on any packet means the motor is cut — the single field a
+  status widget should key on. `loop_hz == 0` means the real-time loop died.
+- `current_mA` / `vib_g` / `temperature_c` sit under `metrics` on `TELEMETRY`
+  (window statistics) but under `trigger` on `EMERGENCY_TRIP` (raw
+  instantaneous). Same names, different parent, different meaning.
+- Threshold and baseline values in any example are **illustrative** — measured
+  per-motor at boot, read from the wire, never hardcoded.
+- `ST_TRIPPED` is terminal: no `TELEMETRY` follows a trip, recovery is a power
+  cycle.
 
-**`CALIBRATION_LOCKED`** — once, at the second magnet pass on boot.
-```json
-{
-  "node": "conveyor-01", "fw": "2.2.0", "type": "CALIBRATION_LOCKED",
-  "seq": 1, "t_ms": 3184, "uptime_s": 3, "state": "STEADY_STATE", "loop_hz": 498, "relay_open": false,
-  "warning": { "level": "NONE", "channels": [], "k_fraction": 0.80 },
-  "baseline": { "current_mA": 806.10, "vib_g": 0.0682, "temperature_c": 29.40, "period_ms": 1024, "rpm": 58.59 },
-  "thresholds": { "current_mA": 1410.67, "vib_g": 2.5682, "temperature_c": 64.40, "period_ms": 1280 },
-  "warn_thresholds": { "current_mA": 1128.54, "vib_g": 2.1546, "temperature_c": 51.52, "period_ms": 1024 },
-  "factors": { "k_current": 1.75, "k_period": 1.25, "offset_vib_g": 2.5, "offset_temp_c": 35.0 }
-}
-```
-This is the **only** frame that carries `thresholds` — frontend must cache them client-side on receipt and draw them as reference lines on every chart from then on; they never repeat on the normal stream. `warn_thresholds` (= `thresholds * k_fraction`) is the advisory line — draw it lighter/thinner than the trip threshold.
-
-**`EMERGENCY_TRIP`** — immediate, bypasses the 250ms cadence entirely.
-```json
-{
-  "node": "conveyor-01", "fw": "2.2.0", "type": "EMERGENCY_TRIP",
-  "seq": 1235, "t_ms": 61903, "uptime_s": 61, "state": "TRIPPED", "loop_hz": 509, "relay_open": true,
-  "warning": { "level": "TRIP", "channels": ["CURRENT"], "k_fraction": 0.80 },
-  "cause": "OVERCURRENT",  // OVERCURRENT | VIBRATION | OVERTEMPERATURE | ROTATION_STALL | SENSOR_FAILURE | CALIBRATION_TIMEOUT | NONE
-  "trigger": { "current_mA": 1687.20, "vib_g": 0.0931, "temperature_c": 43.88, "rpm": 41.30, "rpm_cv_pct": 2.4 }, // RAW instantaneous, never averages
-  "thresholds": { "current_mA": 1410.67, "vib_g": 2.5682, "temperature_c": 64.40, "period_ms": 1280 },
-  "response_us": 1842,      // MEASURED sample-instant → relay commanded
-  "confirm_mA": 0.42,       // post-trip INA219 read; -1 = unreadable
-  "cutoff_verified": true,  // false here = WELDED CONTACTS — alarm loudly, this is a hardware failure state, not a normal trip
-  "post_capture_ms": 1000   // a POSTTRIP_DUMP covering this many ms is coming; use it to know how much to wait for
-}
-```
-By the time this is serialized the relay has already opened — the packet reports history, it does not cause the cutoff. `cutoff_verified: false` is a distinct, more severe UI state from a normal trip and should be visually treated as such (e.g. a different alarm color/persistent banner, not just another red trip card). Note `current_mA`/`vib_g`/`temperature_c` live under `trigger` here — same field names as `TELEMETRY`, different parent, raw instantaneous rather than windowed. `warning.level` is always `"TRIP"` here — it's the same advisory axis as `TELEMETRY`, just at its escalated end, so the dashboard can render one consistent scale instead of two unrelated fields.
-
-**`BLACKBOX_DUMP`** — the pre-incident circular buffer, sent chunked after a trip.
-```json
-{
-  "node": "conveyor-01", "type": "BLACKBOX_DUMP",
-  "chunk": 0, "chunks": 4, "interval_ms": 20,
-  "columns": ["t_ms", "current_mA", "vib_g", "temperature_c"],
-  "samples": [
-    [59920, 809.11, 0.070, 43.1],
-    [59940, 815.63, 0.072, 43.1],
-    [59960, 848.20, 0.079, 43.2]
-    // ... 25 rows per chunk
-  ]
-}
-```
-No `fw`, `seq`, `t_ms`/`uptime_s`, or `warning` — this doesn't go through the shared packet serializer. Rows are positional per `columns`, not keyed objects — parse by index. Frontend must buffer all `chunks` (keyed by `chunk` index) before rendering, since order of arrival isn't guaranteed on a lossy link. Covers the 2.0s **before** the trip (up to 100 rows across up to 4 chunks of 25). This is what feeds the "seconds leading up to the fault" replay view — pair it with the `EMERGENCY_TRIP` that triggered it, and with the `POSTTRIP_DUMP` that follows it, via matching `t_ms` proximity; there's no shared trip ID yet (see open items).
-
-**`POSTTRIP_DUMP`** — the post-incident linear buffer, sent chunked once it's full.
-```json
-{
-  "node": "conveyor-01", "type": "POSTTRIP_DUMP",
-  "chunk": 0, "chunks": 2, "interval_ms": 20,
-  "columns": ["t_ms", "current_mA", "vib_g", "temperature_c"],
-  "samples": [
-    [61903, 1680.40, 0.09, 43.9],
-    [61923, 210.70, 0.06, 43.8]
-    // ... 25 rows per chunk
-  ]
-}
-```
-Identical shape to `BLACKBOX_DUMP` — same `columns`, same 20ms cadence, so the two splice into one continuous trace across the instant of cutoff. Covers the 1.0s **after** the trip (up to 50 rows across up to 2 chunks of 25) — the current actually collapsing to zero, not just the single `confirm_mA` sample. Sent only once the firmware has finished capturing it, so it arrives some time after `EMERGENCY_TRIP` and `BLACKBOX_DUMP`, never simultaneously with them — don't assume all three land in one WebSocket frame or even the same second.
-
-**`HELLO`** — connection handshake / current-state snapshot, sent on client connect (and available on request) so a late-joining dashboard doesn't have to wait for the next `CALIBRATION_LOCKED` to get thresholds.
-```json
-{
-  "node": "conveyor-01", "fw": "2.2.0", "type": "HELLO",
-  "state": "STEADY_STATE", "calibrated": true,
-  "relay_open": false, "loop_hz": 511,
-  "seq": 1234, "rpm_cv_pct": 1.8,
-  "thresholds": { "current_mA": 1410.67, "vib_g": 2.5682, "temperature_c": 64.40, "period_ms": 1280 },
-  "warn_thresholds": { "current_mA": 1128.54, "vib_g": 2.1546, "temperature_c": 51.52, "period_ms": 1024 }
-}
-```
-No `t_ms`/`uptime_s`/`warning` here. Frontend should send/expect this immediately on WebSocket open and treat it exactly like a `CALIBRATION_LOCKED` for the purpose of caching `thresholds`/`warn_thresholds` — except it also carries `calibrated`, which the dashboard should check before trusting either at all (a rig that hasn't finished calibrating yet has no real thresholds to show). `seq` here lets a late-joining client learn where the stream currently is, so its first observed `TELEMETRY` packet isn't mistaken for a gap.
-
-**`ai_summary`** (frontend section below) — not yet finalized as a wire format; needs its own `type` value and shape before backend/frontend integration, see open items.
+**`ai_summary`** (frontend section below) — not yet finalized as a wire format;
+needs its own `type` value and shape before backend/frontend integration, see
+open items.
 
 ## Web / Frontend Architecture
 Stack: React + Three.js (digital twin scene) + a dashboard layer (recharts/Chart.js-style graphs), talking to the backend over the same WebSocket connection the backend uses to ingest firmware telemetry.
 
 ### WebSocket client (single hook, e.g. `useTelemetrySocket`)
-- One connection, one place that parses incoming JSON by message `type` and fans it out: `TELEMETRY` (250ms), `CALIBRATION_LOCKED` (once, on boot), `EMERGENCY_TRIP` (immediate), `BLACKBOX_DUMP` (chunked, post-trip), `POSTTRIP_DUMP` (chunked, sent after `BLACKBOX_DUMP` once captured), `HELLO` (on connect), and `ai_summary` (see below).
-- On connect, expect (or explicitly request) a `HELLO` first — treat it like `CALIBRATION_LOCKED` for caching thresholds, but gate on `calibrated: true` before trusting them.
-- Buffer `BLACKBOX_DUMP` and `POSTTRIP_DUMP` chunks separately, each by their own `chunk` index until their own `chunks` total have arrived (order isn't guaranteed within either), then splice pre- and post- into one continuous trace for the fault replay — they share `columns`/`interval_ms` shape but arrive as two separate dumps, not one.
+- One connection, one place that parses incoming JSON by message `type` and fans it out: `TELEMETRY` (250ms), `CALIBRATION_LOCKED` (once, on boot), `EMERGENCY_TRIP` (immediate, sent twice — dedupe on `seq`), `BLACKBOX_DUMP` (chunked, pre-trip), `POSTTRIP_DUMP` (chunked, ~1s post-trip), `HELLO` (on connect), and `ai_summary` (see below).
+- On connect, expect a `HELLO` first — treat it like `CALIBRATION_LOCKED` for caching `thresholds`/`warn_thresholds`, but gate on `calibrated: true` before trusting them. Seed the `seq` gap-detection baseline from `HELLO.seq`.
+- Buffer `BLACKBOX_DUMP` and `POSTTRIP_DUMP` chunks separately (two distinct chunk streams, not a continuation of each other), each by its own `chunk` index until its own `chunks` total have arrived (order isn't guaranteed within either), then splice pre- and post- into one continuous trace for the fault replay. A fresh `EMERGENCY_TRIP` clears any prior in-flight or completed replay of both kinds.
 - Keep a bounded client-side ring buffer (e.g. last 100–300 samples) per metric for the graphs — don't let it grow unbounded over a demo run.
-- Track a "last telemetry timestamp" separately from the data itself, so the UI can show a stale/disconnected state if packets stop arriving (mirrors the loop-completion heartbeat on the firmware side).
+- Track a "last telemetry timestamp" separately from the data itself, so the UI can show a stale/disconnected state if packets stop arriving (mirrors the loop-completion heartbeat on the firmware side). Note `ST_TRIPPED` is terminal — no more `TELEMETRY` follows a trip, so going stale after one is expected, not a bug.
+- Track the current `warning` object (from whichever enveloped message arrived last) as its own piece of state — `level: "ALERT"` should read as a distinct, amber, report-only tier, separate from both the healthy state and an actual `EMERGENCY_TRIP`.
 
 ### 3D Digital Twin (Three.js)
 - Belt + pulley + motor geometry, with the **motor mesh** (not the belt) color-mapped to temperature on a heatmap gradient (cool → hot) driven by `metrics.temperature_c` from `TELEMETRY`. This changed from an earlier belt-surface heatmap design when the temperature sensor moved from a non-contact IR read of the belt (MLX90614) to a DS18B20 contact probe on the motor casing — the reading is motor temperature now, not belt temperature, so it belongs on the motor mesh.
 - There is still only **one** temperature reading, one physical point (the probe's contact point on the casing), not a thermal field across the whole motor. Apply it as a uniform tint across the motor mesh (simplest, most honest), or a localized "hot zone" falloff centered at the probe's mounting point as an illustrative device — if you do the latter, note in the UI/pitch that it's illustrative, not multi-point sensing, so it doesn't read as an overclaim to evaluators.
 - `metrics.vib_rms_g` can drive a small procedural jitter/shake on the pulley or belt mesh — cheap, effective demo signal, and reinforces the "digital twin reacts live" story.
 - `metrics.rpm` drives the belt texture's UV scroll speed, so belt motion in the 3D view visually matches the rig's actual current speed, and visibly stops on a trip (`relay_open: true` / `state: "TRIPPED"`).
+- `warning.level === "ALERT"` gets its own amber visual state, distinct from both healthy and tripped — that separation is the whole point of the advisory tier.
 - On `EMERGENCY_TRIP`: freeze motion, snap the belt/pulley material to a fault color, and surface `cause` directly in the scene, not just a side panel. Treat `cutoff_verified: false` as a distinct, more alarming visual state (different color/persistent banner) — that's a welded-contacts hardware failure, not a normal trip.
-- Use the cached `CALIBRATION_LOCKED.thresholds` to drive where the heatmap/jitter scale "maxes out," so the visual intensity is scaled to this specific motor's actual calibrated limits, not an arbitrary fixed range.
+- Use the cached `thresholds` to drive where the heatmap/jitter scale "maxes out," so the visual intensity is scaled to this specific motor's actual calibrated limits, not an arbitrary fixed range.
 
 ### Dashboard graphs
 - Rolling time-series line charts for `current_mA`, `vib_rms_g`, and `temperature_c`, fed from the same ring buffer as the 3D view so both stay in sync.
-- Draw each `CALIBRATION_LOCKED.thresholds` value as a static reference line on its matching chart the moment that message arrives — it's the only frame that carries them.
+- Draw **two** reference lines per chart: the red `thresholds` value and the amber `warn_thresholds` value, both cached from whichever of `HELLO` / `CALIBRATION_LOCKED` arrived first — those are the only frames that carry them.
+- A dedicated `rpm_cv_pct` chart is the predictive-maintenance story: steady mean RPM with rising jitter is the "we saw it coming" narrative, and it never trips on its own.
 - Mark `EMERGENCY_TRIP` events as vertical annotations with their `cause` label, so judges can see cause → effect against the live telemetry. Show `response_us` next to the marker — it's a strong number for the demo (sub-20ms goal).
+- Post-trip replay view: `BLACKBOX_DUMP` + `POSTTRIP_DUMP` on one axis with the cutoff instant marked — current dropping to zero *and staying there* is the proof, in a way one `confirm_mA` reading can't be.
 - DS18B20 only produces a fresh reading roughly every ~750ms (12-bit conversion time), slower than the 250ms telemetry rate — don't expect it to visibly step on every packet; that's the sensor, not a dashboard bug.
-- Surface `queue_drops` somewhere small/unobtrusive (e.g. a connection-health indicator) — non-zero means Core 0 fell behind, not a fault, but worth knowing if the dashboard looks laggy during rehearsal.
+- Surface `queue_drops` and `loop_hz` in a small connection-health indicator — non-zero drops means Core 0 fell behind (not a fault, but worth knowing if the dashboard looks laggy during rehearsal); `loop_hz == 0` is the loudest possible signal, the real-time loop died.
 
 ### AI health summary integration
 - Lives in `backend/ai-summary`, not on the frontend and not on the ESP32 — per the core design principle below, this is a Core-0-side/backend-side concern only, never in the firmware's real-time safety path.
@@ -233,5 +250,6 @@ The relay/safety trip stays a fully local, self-contained decision on Core 1 —
 ## Open items / not yet reconciled
 - **`ai_summary` wire format not yet defined** — needs its own `type` value, a shape (e.g. `{ type: "AI_SUMMARY", t_ms, summary: string, window_s: number }`), and a decision on whether it rides the same WebSocket or a separate REST endpoint.
 - **No shared trip ID across `EMERGENCY_TRIP`, its `BLACKBOX_DUMP`, and its `POSTTRIP_DUMP`** — currently only pairable by `t_ms` proximity, and the two dump types don't even carry `t_ms` at the top level (only inside `samples` rows). Worth adding a `trip_id` to all three if there's time; otherwise document the proximity-matching approach frontend uses.
-- **WebSocket-direct vs MQTT+broker**: current design is a direct ESP32→backend WebSocket client. 
+- **WebSocket-direct vs MQTT+broker** — current design is a direct ESP32→backend WebSocket client; not revisited since.
 - Confirm relay module trigger logic level matches ESP32's 3.3V GPIO output (some boards expect 5V and need a logic-level shifter/transistor).
+- SoftAP fallback address (`ws://192.168.4.1:81`) should be printed somewhere physical on the rig — if venue WiFi fails, judges' dashboards need to know where to point.
