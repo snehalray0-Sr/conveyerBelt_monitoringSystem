@@ -1,6 +1,10 @@
 ========================================================================================================================
-                          ConveyorPulse v2.2.0 — DUAL-CORE EXECUTION ARCHITECTURE
+                          ConveyorPulse v2.3.0 — DUAL-CORE EXECUTION ARCHITECTURE
 ========================================================================================================================
+  v2.3.0 adds four predictive signals (belt force, thermal resistance,
+  vibration residual, belt elongation) — see the [OPT-16..19] markers below.
+  None of them touch the relay path: assertCutoff() is still the unconditional
+  first statement of executeTrip(), unchanged from v2.2.0.
 
  [ CORE 1: Safety & Real-Time Engine (Prio 3) ]           [ CORE 0: Network & WebSocket Engine (Prio 1) ]
  ──────────────────────────────────────────────           ───────────────────────────────────────────────
@@ -37,10 +41,23 @@
    ║ 2. SENSOR INTEGRITY (fail-safe; fires in ANY state)          ║                │
    ║      sensorFaults >= 5 && g_state != ST_TRIPPED              ║                │
    ║        ──► executeTrip(SENSOR_FAILURE)                       ║                │
-   ║ 3. ROTATION: hallSnapshot() -> new pass?                     ║                │
-   ║      periodTracker.push(period)                    [OPT-13] ║                │
+   ║ 3. ROTATION: hallSnapshot() -> raw pulse?                    ║                │
+   ║      [OPT-19] classify by PARITY, not by which magnet:       ║                │
+   ║        ODD  raw pulse -> PRIMARY  -> new pass (as v2.2.0)    ║                │
+   ║        EVEN raw pulse -> SECONDARY -> belt-gap sample only   ║                │
+   ║      (2nd magnet + this sensor is the ONLY hardware change;  ║                │
+   ║       both magnets MUST be mounted or rpm/stall timing        ║                │
+   ║       silently degrades to ~half responsiveness — see        ║                │
+   ║       CLAUDE.md "looks like a bug but isn't")                ║                │
+   ║      on new pass: periodTracker.push(period)        [OPT-13]║                │
+   ║ 3b. PREDICTIVE SIGNALS (every pass, from values above)       ║                │
+   ║      belt_speed = f(rpm) ; belt_force = (V*I)/belt_speed    [OPT-16]         │
+   ║      thermal_R  = (T - T_ambient)/(V*I)                     [OPT-17]         │
+   ║      vib_predicted = ratio * I ; vib_residual = vib - pred  [OPT-18]         │
+   ║      belt_elongation_pct from latest belt-gap sample        [OPT-19]         │
    ║ 4. BLACK BOX: blackBoxPush() every 20 ms                     ║                │
-   ║      (100 pts = 2.0 s pre-incident ring)                     ║                │
+   ║      (100 pts = 2.0 s pre-incident ring; unchanged — carries ║                │
+   ║       current/vib/temp only, not the new predictive signals) ║                │
    ╚═════════════════════════╤═══════════════════════════════════╝                │
                              ▼                                                    │
                     switch (g_state) { ... }                                     │
@@ -74,12 +91,22 @@
      (Pass 2: Magnet passes Hall sensor again)                                   │
         │                                                                        │
         ▼                                                                        │
-   [ PASS 2: CALIBRATION LOCK ]                                                  │
+   [ PASS 2: CALIBRATION LOCK ]  (this is PRIMARY pass #2, [OPT-19] —           │
+    a secondary/belt-gap sample may have landed between primary #1 and #2)      │
    • Nominal period T_nominal = t2 - t1                                          │
    • Derive TRIP Thresholds (I*1.75, a+2.5g, T+35°C, P*1.25)                     │
+   • [OPT-16] belt_force baseline = f(baseline_current, nominal_rpm);            │
+             thresh_belt_force = baseline * 1.75  (no separate accumulator —    │
+             rpm/belt-speed isn't known until THIS exact pass)                  │
+   • [OPT-18] vib_to_current ratio = calVib.mean() / calCurrent.mean()(A)       │
+   • [OPT-19] baseline_belt_gap_ms = last secondary-pulse sample (0 if the      │
+             2nd magnet never triggered the sensor in this window)             │
    • [OPT-14] Derive WARN Band = Trip * 0.80                                     │
    • [OPT-13] periodTracker.reset(); warnSticky = 0                              │
    • g_calibrated = true (write-once lock) & LED ON                              │
+   • [OPT-17] thermalBaselineStartMs = nowMs; g_thermalBaselineLocked = false   │
+             (thermal resistance gets its OWN, LATER lock — see below;         │
+              this ~1-revolution window is far too short for a thermal figure) │
    • p.seq = nextSeq() [OPT-12] stamped BEFORE push                              │
    • queuePush(CALIBRATION_LOCKED) ─────────────────────────────────────────────►│ Broadcast Event JSON
         │                                                                        │ + Baselines & Warn Thresholds
@@ -89,14 +116,25 @@
    ROTATION / BLACK BOX steps above have already run:                    │ webSocket.loop()        │
         │                                                                │                         │
         ▼                                                                │ 1. qTrip receive(0)     │
- ╔═══════════════════════════════════════════════════════════════════╗   │    (drained FIRST,      │
- ║        [I3] RAW THRESHOLD EVALUATION — THE TRIP DECISION          ║   │     unconditionally)    │
+   [OPT-17] if !g_thermalBaselineLocked:                                 │    (drained FIRST,      │
+     accumulate thermal_R; once THERMAL_BASELINE_WINDOW_MS elapsed       │     unconditionally)    │
+     since calibration lock -> derive baseline+thresh, THEN set the      │                         │
+     flag (write-fields-then-flag, mirrors g_calibrated). Purely         │                         │
+     additive bookkeeping — never touches the relay.                    │                         │
+        │                                                                │                         │
+        ▼                                                                │                         │
+ ╔═══════════════════════════════════════════════════════════════════╗   │                         │
+ ║        [I3] RAW THRESHOLD EVALUATION — THE TRIP DECISION          ║   │                         │
  ║             (Evaluates RAW values; never averages)                ║   │                         │
  ╚═══════════════════════════════════════════════════════════════════╝   │ 2. if bbDumpPending:    │
    ├─ mA     >= I_thresh       ──► OVERCURRENT                           │    BLACKBOX_DUMP        │
    ├─ vib_g  >= a_thresh       ──► VIBRATION                             │    (Pre-incident ring,  │
    ├─ °C     >= Temp_thresh    ──► OVERTEMPERATURE                       │     4 chunks x 25 rows) │
    ├─ (now - lastPassMs) >= T_thresh ──► ROTATION_STALL                  │                         │
+   ├─ belt_force >= thresh_belt_force (thresh>0 gate)  ──► BELT_JAM            [OPT-16]            │
+   ├─ g_thermalBaselineLocked && thermal_R >= thresh_R ──► BEARING_DEGRADATION [OPT-17]            │
+   ├─ vib_residual >= OFFSET_VIB_RESIDUAL_TRIP_G       ──► BEARING_WEAR        [OPT-18]            │
+   ├─ belt_elongation_pct >= BELT_ELONGATION_TRIP_PCT  ──► BELT_ELONGATION     [OPT-19]            │
    │                                                                     │ 3. if bbSent && !pbSent │
    ├── FAULT DETECTED ──► ┌─── executeTrip() ────────────────────────┐   │       && g_pbFrozen:    │
    │                      │ 1. assertCutoff() [FIRST, PIN_RELAY=HIGH]│   │    POSTTRIP_DUMP [O-15] │
@@ -132,10 +170,17 @@
                              ├─ mA      >= 0.80 * I_thresh                            │
                              ├─ vib_g   >= 0.80 * a_thresh                            │
                              ├─ °C      >= 0.80 * Temp_thresh                         │
-                             └─ elapsed >= 0.80 * T_thresh                            │
+                             ├─ elapsed >= 0.80 * T_thresh                            │
+                             ├─ belt_force  >= 0.80 * thresh_belt_force    [OPT-16]  │
+                             ├─ thermal_R   >= 0.80 * thresh_R (gated on   [OPT-17]  │
+                             │    g_thermalBaselineLocked)                           │
+                             ├─ vib_residual >= OFFSET_VIB_RESIDUAL_WARN_G [OPT-18]  │
+                             └─ belt_elongation_pct >= WARN_PCT            [OPT-19]  │
                             │                                                         │
                             ▼                                                         │
-                          Accumulate: accCurrent, accVib(RMS), accTemp                │
+                          Accumulate: accCurrent, accVib(RMS), accTemp,               │
+                                      accBeltForce, accThermalR,                      │
+                                      accVibResidual, accVibPredicted   [OPT-16..18]  │
                             │                                                         │
                             └─ Every 250 ms:                                          │
                                 1. rpm_cv_pct = periodTracker.cvPercent() [OPT-13]    │

@@ -1,5 +1,5 @@
 /* =============================================================================
- *  MOTOR GUARD  v2.2
+ *  MOTOR GUARD  v2.3
  *  Industrial Motor Protection & Predictive Maintenance Edge Node
  *  ESP32 (dual-core) · Arduino Core + FreeRTOS
  * -----------------------------------------------------------------------------
@@ -80,6 +80,48 @@
  *         the curve. The post buffer has its own freeze handshake
  *         (`g_pbFrozen`), so Core 0's dump stays lock-free exactly like the
  *         pre-incident one.
+ *  OPT-16 BELT FORCE (predictive). F = (V*I) / v_belt distinguishes a heavily
+ *         loaded-but-healthy belt (high power, high speed -> moderate force)
+ *         from a soft jam (elevated current but v_belt collapsing -> high
+ *         force). v_belt is derived from the SAME rpm this file already
+ *         computes from the hall pass; no new sensor. Threshold is derived at
+ *         calibration lock from baseline_current_mA and nominal_rpm — never a
+ *         hardcoded Newton figure — consistent with every other threshold in
+ *         this file.
+ *  OPT-17 THERMAL RESISTANCE (predictive). R_th = (T_bearing - T_ambient) /
+ *         (V*I) is a load- and ambient-swing-independent bearing-health
+ *         figure, but it is only meaningful at thermal steady state — the
+ *         motor has not heat-soaked by the time the pass-1/pass-2 calibration
+ *         window closes (that window is ~one shaft revolution; thermal time
+ *         constants are minutes). So its baseline is NOT derived at
+ *         calibration lock like the others: it is a second, independent
+ *         baselining window that runs quietly inside ST_STEADY_STATE for
+ *         THERMAL_BASELINE_WINDOW_MS before this check goes live. Before that
+ *         window closes, thermal-resistance monitoring simply reports 0 and
+ *         cannot warn or trip — same "not ready yet" posture the rest of the
+ *         node takes before g_calibrated.
+ *  OPT-18 VIBRATION RESIDUAL (predictive). predicted_g = ratio * current_A,
+ *         where `ratio` is this motor's own baseline_vibration_g /
+ *         baseline_current_A, captured at the same calibration lock as every
+ *         other baseline (current and vibration are both fast, per-loop
+ *         signals, so the short calibration window is adequate for them,
+ *         unlike OPT-17's thermal figure). residual = measured - predicted,
+ *         clamped at 0, isolates vibration NOT explained by load — the
+ *         bearing-wear signature a fixed vibration threshold cannot see
+ *         because it moves with load.
+ *  OPT-19 BELT ELONGATION via a SECOND MAGNET sharing the EXISTING hall
+ *         sensor/ISR/pin — no new GPIO, no new interrupt. The two magnets are
+ *         indistinguishable at the sensor (a single reed/A3144 sees only
+ *         "an edge"), so they are told apart by PARITY of the raw pulse
+ *         count: the pulse that starts ST_WAITING_PASS_1 -> ST_CALIBRATING is
+ *         pulse #1 ("primary"); every following ODD pulse is also primary and
+ *         reproduces the ORIGINAL single-magnet one-pass-per-revolution
+ *         timing byte-for-byte (rpm, stall, calibration all key off primary
+ *         passes only, exactly as before). Every EVEN pulse is the second
+ *         magnet and feeds ONLY belt elongation — it is never consulted by
+ *         rotation/stall/calibration. See the ROTATION section in
+ *         safetyTask() for the full reasoning, including the bench-test
+ *         requirement that both magnets actually be mounted before flashing.
  *
  *  BUGS FOUND IN REVIEW AND FIXED (each tagged [BUGFIX-n] inline)
  *  ────────────────────────────────────────────────────────────────
@@ -112,11 +154,15 @@
 #include <WebSocketsServer.h>
 #include <ArduinoJson.h>
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846f   // not guaranteed by math.h on every toolchain
+#endif
+
 // ============================= USER CONFIGURATION ==========================
 
 // ---- Identity -------------------------------------------------------------
 #define NODE_ID                 "conveyor-01"
-#define FIRMWARE_VERSION        "2.2.0"
+#define FIRMWARE_VERSION        "2.3.0"
 
 // ---- Network --------------------------------------------------------------
 #define WIFI_SSID               "YOUR_WIFI_SSID"
@@ -166,6 +212,44 @@
                                         // (fixed-size, stack/static only — N7)
 #define RPM_VARIATION_MIN_N     3       // fewer samples than this -> report 0
 
+// ---- Rig electrical / mechanical constants ---------------------------------
+// Neither is measured live — there is no voltage sensor and no independent
+// belt-speed sensor in the finalized BOM (root CLAUDE.md). Both are stated
+// assumptions, not calibrated values; keep them honest in the pitch the same
+// way the DC-motor scoping choice is stated honestly rather than hidden.
+#define SUPPLY_VOLTAGE_V        12.0f   // nominal rig rail; used only for the
+                                        // predictive P = V*I figures below
+#define PULLEY_RADIUS_MM        50.0f   // MEASURE on your rig; belt speed =
+                                        // (rpm/60) * 2*pi*radius [OPT-16]
+
+// ---- Belt force [OPT-16] — predictive, derived at calibration lock --------
+#define K_BELT_FORCE             1.75f  // thresh_force = baseline_force * this
+                                        // (mirrors K_CURRENT; both scale with
+                                        // the same V*I numerator)
+
+// ---- Thermal resistance [OPT-17] — predictive, separate baseline window ---
+#define ASSUMED_AMBIENT_C        25.0f  // no ambient sensor yet (open item);
+                                        // Phase-2: replace with a real one
+#define K_THERMAL_RESISTANCE     2.60f  // thresh_Rth = baseline_Rth * this
+#define THERMAL_BASELINE_WINDOW_MS 60000UL  // steady-state warm-up before this
+                                        // check goes live; tune up for a real
+                                        // shift, this default suits a bench demo
+
+// ---- Vibration residual [OPT-18] — predictive, derived at calibration lock,
+// fixed absolute offsets (a residual, like OFFSET_VIBRATION_G, is already a
+// delta — expressing it as a further multiple would compound two unrelated
+// scale factors) --------------------------------------------------------
+#define OFFSET_VIB_RESIDUAL_WARN_G  1.00f
+#define OFFSET_VIB_RESIDUAL_TRIP_G  1.75f
+
+// ---- Belt elongation [OPT-19] — dual magnet, ONE existing hall sensor -----
+// Percent growth of the magnet-to-magnet gap time versus the baseline gap
+// measured at calibration lock — not an absolute distance, so no tape-measure
+// calibration constant is needed; a fixed % works because it is already a
+// ratio against this belt's own healthy baseline.
+#define BELT_ELONGATION_WARN_PCT    3.0f
+#define BELT_ELONGATION_TRIP_PCT    8.0f
+
 // ---- Timing ---------------------------------------------------------------
 #define BOOT_BLANKING_MS        500     // ignore motor inrush
 #define PASS1_WATCHDOG_MS       10000   // no magnet at all -> fail safe
@@ -185,8 +269,13 @@
                                         //          AFTER the contacts are commanded
 #define TELEMETRY_QUEUE_LEN     16
 #define MAX_SENSOR_FAULTS       5       // consecutive bad reads -> fail safe
-#define JSON_BUFFER_BYTES       1536    // [BUGFIX-3] was 1024; BLACKBOX_DUMP
-                                         // chunks ran close to that margin
+#define JSON_BUFFER_BYTES       2048    // [BUGFIX-3] was 1024, then 1536;
+                                         // BLACKBOX_DUMP chunks ran close to
+                                         // that margin. Raised again for the
+                                         // OPT-16..19 metrics/thresholds now
+                                         // riding TELEMETRY/CALIBRATION_LOCKED/
+                                         // EMERGENCY_TRIP — those grew, dump
+                                         // chunks did not.
 #define BLACKBOX_CHUNK          25      // samples per dump frame
 
 // ---- Sensor configuration -------------------------------------------------
@@ -226,7 +315,11 @@ enum TripCause : uint8_t {
   CAUSE_OVERTEMPERATURE,
   CAUSE_ROTATION_STALL,
   CAUSE_SENSOR_FAILURE,
-  CAUSE_CALIBRATION_TIMEOUT
+  CAUSE_CALIBRATION_TIMEOUT,
+  CAUSE_BELT_JAM,             // [OPT-16] high force, low speed — soft jam
+  CAUSE_BEARING_DEGRADATION,  // [OPT-17] thermal resistance above baseline
+  CAUSE_BEARING_WEAR,         // [OPT-18] vibration above what load explains
+  CAUSE_BELT_ELONGATION       // [OPT-19] magnet-to-magnet gap has stretched
 };
 
 // [OPT-14] Warning severity. Strictly a reporting classification — no value in
@@ -241,10 +334,14 @@ enum WarnLevel : uint8_t {
 // [OPT-14] Which channel raised the advisory. Bitfield, because more than one
 // can be in the warning band at once and the operator wants to see all of them.
 enum WarnFlag : uint8_t {
-  WARNF_CURRENT     = 1 << 0,
-  WARNF_VIBRATION   = 1 << 1,
-  WARNF_TEMPERATURE = 1 << 2,
-  WARNF_ROTATION    = 1 << 3
+  WARNF_CURRENT          = 1 << 0,
+  WARNF_VIBRATION        = 1 << 1,
+  WARNF_TEMPERATURE      = 1 << 2,
+  WARNF_ROTATION         = 1 << 3,
+  WARNF_BELT_FORCE       = 1 << 4,  // [OPT-16]
+  WARNF_BEARING_THERMAL  = 1 << 5,  // [OPT-17]
+  WARNF_BEARING_VIBRATION= 1 << 6,  // [OPT-18]
+  WARNF_BELT_ELONGATION  = 1 << 7   // [OPT-19]
 };
 
 // One atomic unit crossing the queue. Never split apart.
@@ -257,6 +354,12 @@ struct TelemetryPacket {
   float    temperature_C;   // window MEAN   | raw trigger value on a trip
   float    rpm;
   float    rpm_cv_pct;      // [OPT-13] shaft-period coefficient of variation, %
+  float    belt_force_N;     // [OPT-16] window MEAN | raw trigger value on a trip
+  float    belt_speed_mps;   // [OPT-16] latest instantaneous (updates once/rev, like rpm)
+  float    thermal_resistance_C_per_W; // [OPT-17] window MEAN | raw trigger value on a trip
+  float    vib_residual_g;   // [OPT-18] window MEAN | raw trigger value on a trip
+  float    vib_predicted_g;  // [OPT-18] window MEAN | raw trigger value on a trip
+  float    belt_elongation_pct; // [OPT-19] latest instantaneous (updates once/rev)
   float    confirm_mA;      // post-trip INA219 reading (cutoff verification)
   uint32_t response_us;     // sample instant -> contacts commanded [OPT-11]
   uint16_t loop_hz;         // Core 1 heartbeat; 0 means the loop died
@@ -269,8 +372,12 @@ struct TelemetryPacket {
   uint8_t  warn_flags;      // [OPT-14] WarnFlag bitfield
 };
 
-// Written once by Core 1 at calibration lock, then strictly read-only.
-// Core 0 only ever reads it after observing g_calibrated, so no lock is needed.
+// Written once by Core 1 at calibration lock, then strictly read-only, EXCEPT
+// for baseline_thermal_resistance/thresh_thermal_resistance [OPT-17], which
+// get one further write later, when the independent thermal baselining
+// window closes. Core 0 gates the primary fields on g_calibrated and the two
+// thermal fields on g_thermalBaselineLocked; neither lock is needed as long
+// as every reader waits for the matching flag.
 struct CalibrationSet {
   float    baseline_current_mA;
   float    baseline_vibration_g;
@@ -282,6 +389,29 @@ struct CalibrationSet {
   float    thresh_vibration_g;
   float    thresh_temperature_C;
   uint32_t thresh_period_ms;
+
+  // [OPT-16] Derived at calibration lock from baseline_current_mA and
+  // nominal_rpm — see the ROTATION / calibration-lock code for why no
+  // separate accumulator is needed.
+  float    baseline_belt_force_N;
+  float    thresh_belt_force_N;
+
+  // [OPT-17] NOT set at calibration lock (see OPT-17 note at the top of the
+  // file) — written once, later, when the independent thermal baselining
+  // window inside ST_STEADY_STATE closes. The global g_thermalBaselineLocked
+  // flag (mirroring g_calibrated's own write-fields-then-flag pattern) gates
+  // every reader so neither Core ever sees a half-initialized figure.
+  float    baseline_thermal_resistance;
+  float    thresh_thermal_resistance;
+
+  // [OPT-18] ratio, not a threshold — OFFSET_VIB_RESIDUAL_WARN_G/TRIP_G are
+  // fixed config constants, not derived per-motor.
+  float    baseline_vib_to_current_gPerA;
+
+  // [OPT-19] the healthy magnet-to-magnet gap, measured once during the same
+  // pass-1/pass-2 window as nominal_period_ms. 0 until a valid secondary-pulse
+  // sample lands inside that window (see ROTATION section).
+  uint32_t baseline_belt_gap_ms;
 };
 
 struct BlackBoxSample {
@@ -443,6 +573,10 @@ static QueueHandle_t g_qTrip      = NULL;   // 1-slot guaranteed mailbox [OPT-5]
 
 static CalibrationSet   g_cal = {0};
 static volatile bool    g_calibrated  = false;
+// [OPT-17] Set only after baseline_thermal_resistance/thresh_thermal_resistance
+// are both written — same write-fields-then-flag discipline as g_calibrated
+// itself, just on a later timer instead of the pass-1/pass-2 lock.
+static volatile bool    g_thermalBaselineLocked = false;
 static volatile uint8_t g_state       = ST_BOOT;
 static volatile uint16_t g_loopHz     = 0;
 static volatile uint16_t g_queueDrops = 0;
@@ -502,7 +636,9 @@ static inline void hallReset() {
 void safetyTask(void* pv);
 void networkTask(void* pv);
 void executeTrip(TripCause cause, uint32_t nowMs, uint32_t sampleUs,
-                 float cur_mA, float vib_g, float temp_C, float rpm);
+                 float cur_mA, float vib_g, float temp_C, float rpm,
+                 float beltForce_N, float thermalR, float vibResidual_g,
+                 float vibPredicted_g, float beltSpeed_mps, float beltElongPct);
 const char* causeToString(uint8_t c);
 const char* stateToString(uint8_t s);
 const char* typeToString(uint8_t t);
@@ -557,7 +693,9 @@ static inline uint32_t nextSeq() {
 // this pass has already been made and come back clean, so a warning can never
 // sit between a fault and its cutoff.
 static inline uint8_t evaluateWarnings(float cur_mA, float vib_g, float temp_C,
-                                       uint32_t nowMs, uint32_t lastPassMs) {
+                                       uint32_t nowMs, uint32_t lastPassMs,
+                                       float beltForce_N, float thermalR,
+                                       float vibResidual_g, float beltElongPct) {
   uint8_t flags = 0;
   if (cur_mA  >= g_cal.thresh_current_mA     * K_WARN_FRACTION) flags |= WARNF_CURRENT;
   if (vib_g   >= g_cal.thresh_vibration_g    * K_WARN_FRACTION) flags |= WARNF_VIBRATION;
@@ -565,6 +703,20 @@ static inline uint8_t evaluateWarnings(float cur_mA, float vib_g, float temp_C,
   if (g_cal.thresh_period_ms > 0 && lastPassMs &&
       (float)(uint32_t)(nowMs - lastPassMs) >=
       (float)g_cal.thresh_period_ms * K_WARN_PERIOD_FRACTION)   flags |= WARNF_ROTATION;
+
+  // [OPT-16] Force threshold does not exist until calibration lock; a 0.0f
+  // thresh_belt_force_N (pre-lock) can never be exceeded by a real reading.
+  if (g_cal.thresh_belt_force_N > 0.0f &&
+      beltForce_N >= g_cal.thresh_belt_force_N * K_WARN_FRACTION) flags |= WARNF_BELT_FORCE;
+  // [OPT-17] Silent (correctly) until the separate thermal baseline window
+  // closes — see the OPT-17 note. g_thermalBaselineLocked is the gate.
+  if (g_thermalBaselineLocked &&
+      thermalR >= g_cal.thresh_thermal_resistance * K_WARN_FRACTION) flags |= WARNF_BEARING_THERMAL;
+  // [OPT-18] Fixed absolute offsets, not a fraction of a trip threshold —
+  // see the config-block comment on OFFSET_VIB_RESIDUAL_WARN_G.
+  if (vibResidual_g >= OFFSET_VIB_RESIDUAL_WARN_G) flags |= WARNF_BEARING_VIBRATION;
+  // [OPT-19] Percent-growth metric — already a ratio, so compared directly.
+  if (beltElongPct  >= BELT_ELONGATION_WARN_PCT)   flags |= WARNF_BELT_ELONGATION;
   return flags;
 }
 
@@ -573,12 +725,34 @@ static inline uint8_t evaluateWarnings(float cur_mA, float vib_g, float temp_C,
 // instead of two unrelated fields.
 static inline uint8_t causeToWarnFlag(uint8_t cause) {
   switch (cause) {
-    case CAUSE_OVERCURRENT:     return WARNF_CURRENT;
-    case CAUSE_VIBRATION:       return WARNF_VIBRATION;
-    case CAUSE_OVERTEMPERATURE: return WARNF_TEMPERATURE;
-    case CAUSE_ROTATION_STALL:  return WARNF_ROTATION;
-    default:                    return 0;
+    case CAUSE_OVERCURRENT:        return WARNF_CURRENT;
+    case CAUSE_VIBRATION:          return WARNF_VIBRATION;
+    case CAUSE_OVERTEMPERATURE:    return WARNF_TEMPERATURE;
+    case CAUSE_ROTATION_STALL:     return WARNF_ROTATION;
+    case CAUSE_BELT_JAM:           return WARNF_BELT_FORCE;        // [OPT-16]
+    case CAUSE_BEARING_DEGRADATION:return WARNF_BEARING_THERMAL;   // [OPT-17]
+    case CAUSE_BEARING_WEAR:       return WARNF_BEARING_VIBRATION; // [OPT-18]
+    case CAUSE_BELT_ELONGATION:    return WARNF_BELT_ELONGATION;   // [OPT-19]
+    default:                       return 0;
   }
+}
+
+// [OPT-16] v_belt from the SAME rpm the hall pass already produces. Pure O(1)
+// arithmetic — no allocation, no blocking, fits the fast-loop budget trivially.
+static inline float computeBeltSpeed_mps(float rpm, float radius_mm) {
+  if (rpm <= 0.0f) return 0.0f;
+  const float radius_m = radius_mm / 1000.0f;
+  const float circumference_m = 2.0f * (float)M_PI * radius_m;
+  return (rpm / 60.0f) * circumference_m;
+}
+
+// [OPT-16] F = P / v_belt. Below MIN_BELT_SPEED_MPS the shaft reads as
+// stopped/near-stopped — that condition is CAUSE_ROTATION_STALL's job, not
+// this one's, so force reads 0 rather than diverging toward infinity.
+static inline float computeBeltForce_N(float voltage_V, float current_A, float speed_mps) {
+  const float MIN_BELT_SPEED_MPS = 0.02f;
+  if (speed_mps <= MIN_BELT_SPEED_MPS) return 0.0f;
+  return (voltage_V * current_A) / speed_mps;
 }
 
 // ===========================================================================
@@ -603,9 +777,16 @@ void safetyTask(void* pv) {
   uint32_t loopsThisWindow = 0;
 
   uint32_t t1 = 0, t2 = 0;
-  uint32_t lastPassCount = 0;
   uint32_t lastPassMs    = 0;      // [BUGFIX-1] 0 == "no real pass observed yet"
   uint32_t calEntryMs    = tBoot;
+
+  // [OPT-19] Dual-magnet parity state. See the ROTATION section below and the
+  // OPT-19 note at the top of the file.
+  uint32_t lastRawCount       = 0;  // last g_hallCount observed, either magnet
+  uint32_t rawPulseIndex      = 0;  // monotonic count of raw pulses classified
+  uint32_t lastPrimaryStampMs = 0;  // timestamp of the last PRIMARY (odd) pulse
+  uint32_t rawBeltGapMs       = 0;  // most recent primary->secondary interval
+  bool     beltGapValid       = false;
 
   float rawCurrent_mA   = 0.0f;
   float rawVibration_g  = 0.0f;
@@ -613,6 +794,17 @@ void safetyTask(void* pv) {
   float baselineTemp_C  = 0.0f;
   float rpm             = 0.0f;
   float rpmCv_pct       = 0.0f;    // [OPT-13] recomputed once per telemetry window
+
+  // [OPT-16..19] Predictive-signal task-local state.
+  MeanAccumulator accBeltForce, accThermalResistance, accVibResidual, accVibPredicted;
+  MeanAccumulator thermalBaselineAcc;   // [OPT-17] separate steady-state warm-up window
+  uint32_t thermalBaselineStartMs = 0;  // set once, at entry to ST_STEADY_STATE
+  float rawBeltSpeed_mps     = 0.0f;
+  float rawBeltForce_N       = 0.0f;
+  float rawThermalResistance = 0.0f;
+  float rawVibPredicted_g    = 0.0f;
+  float rawVibResidual_g     = 0.0f;
+  float rawBeltElongationPct = 0.0f;
 
   uint8_t sensorFaults  = 0;
   // [OPT-14] Sticky across the 250 ms window: any raw sample that entered the
@@ -686,27 +878,103 @@ void safetyTask(void* pv) {
     // Fail SAFE, not silent.
     if (sensorFaults >= MAX_SENSOR_FAULTS && g_state != ST_TRIPPED) {
       executeTrip(CAUSE_SENSOR_FAILURE, nowMs, sampleUs,
-                  rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm);
+                  rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm,
+                  0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
       continue;
     }
 
     // ---------------------------------------------------------------------
     // 2. ROTATION — consume the ISR snapshot atomically [OPT-3]
+    //
+    // [OPT-19] Two passive magnets now share this ONE existing hall sensor —
+    // no new pin, no new interrupt, hallISR itself is untouched. The sensor
+    // cannot tell the magnets apart, so raw pulses are classified here by
+    // PARITY: pulse #1 (the pulse that ends ST_WAITING_PASS_1) is "primary",
+    // every following ODD pulse is also primary, and primary-to-primary
+    // reproduces the ORIGINAL single-magnet one-pass-per-revolution timing
+    // exactly — rpm, stall and calibration below are byte-for-byte the same
+    // computation as before this feature existed. EVEN pulses are the second
+    // magnet and are consumed ONLY for belt elongation; they never reach rpm,
+    // stall, or calibration.
+    //
+    // BENCH-TEST REQUIREMENT before flashing: both magnets must actually be
+    // mounted. With only the original single magnet present, every other
+    // pulse is misclassified as "secondary" and rpm/stall timing degrades to
+    // roughly half its designed responsiveness (nominal_period_ms locks at
+    // ~2x the true revolution period). Confirm two pulses per revolution — or
+    // watch rpm read at roughly half the true value — before trusting stall
+    // response time on the bench.
     // ---------------------------------------------------------------------
-    uint32_t passCount, passStampMs;
-    hallSnapshot(&passCount, &passStampMs);
-    const bool newPass = (passCount != lastPassCount);
+    uint32_t rawCount, rawStampMs;
+    hallSnapshot(&rawCount, &rawStampMs);
+    bool newPass = false;   // true only on a PRIMARY pass (one per revolution)
+    if (rawCount != lastRawCount) {
+      // The fast loop runs far faster than the shaft can turn, so consecutive
+      // polls see exactly one new raw pulse in the overwhelming common case;
+      // the loop below is a defensive guard, not the expected path.
+      const uint32_t deltaRaw = rawCount - lastRawCount;
+      for (uint32_t i = 0; i < deltaRaw; i++) {
+        rawPulseIndex++;
+        if ((rawPulseIndex & 1u) == 1u) {
+          newPass = true;   // primary (odd) pulse: one full revolution boundary
+        } else if (lastPrimaryStampMs && rawStampMs > lastPrimaryStampMs) {
+          // [OPT-19] Secondary (even) pulse: primary->secondary gap. Bounded
+          // against the stall threshold so a missed edge or a parity slip
+          // reports as "no sample" rather than a false elongation reading.
+          const uint32_t gapMs = rawStampMs - lastPrimaryStampMs;
+          if (g_cal.thresh_period_ms == 0 || gapMs < g_cal.thresh_period_ms) {
+            rawBeltGapMs  = gapMs;
+            beltGapValid  = true;
+          }
+        }
+      }
+      lastRawCount = rawCount;
+    }
     if (newPass) {
-      lastPassCount = passCount;
       // [BUGFIX-1] lastPassMs is 0 until a REAL pass has been seen, so the
       // very first pass never computes a period against a stale boot-time
       // reference — it only starts timing from here.
-      if (lastPassMs && passStampMs > lastPassMs) {
-        const uint32_t period = passStampMs - lastPassMs;
+      if (lastPassMs && rawStampMs > lastPassMs) {
+        const uint32_t period = rawStampMs - lastPassMs;
         rpm = period ? (60000.0f / (float)period) : 0.0f;
         periodTracker.push(period);        // [OPT-13] jitter history
       }
-      lastPassMs = passStampMs;
+      lastPassMs         = rawStampMs;
+      lastPrimaryStampMs = rawStampMs;
+    }
+
+    // [OPT-16] Belt speed/force from the rpm this section just produced (or
+    // held over from the last primary pass — same "update once per revolution,
+    // hold between events" treatment rpm itself already gets).
+    rawBeltSpeed_mps = computeBeltSpeed_mps(rpm, PULLEY_RADIUS_MM);
+    rawBeltForce_N   = computeBeltForce_N(SUPPLY_VOLTAGE_V, rawCurrent_mA / 1000.0f, rawBeltSpeed_mps);
+
+    // [OPT-17] Thermal resistance from THIS pass's raw current/temperature.
+    // Only meaningful once ASSUMED_AMBIENT_C is actually below the casing —
+    // guarded the same way the OPT-16 force calc guards near-zero speed.
+    {
+      const float powerNow_W = SUPPLY_VOLTAGE_V * (rawCurrent_mA / 1000.0f);
+      const float deltaT_now = rawTemperature_C - ASSUMED_AMBIENT_C;
+      rawThermalResistance = (powerNow_W > 0.05f && deltaT_now > 0.0f)
+                               ? (deltaT_now / powerNow_W) : 0.0f;
+    }
+
+    // [OPT-18] Residual = measured − what this motor's own baseline load
+    // relationship predicts for the current draw right now. Clamped at 0:
+    // running quieter than predicted is not a fault.
+    rawVibPredicted_g = g_cal.baseline_vib_to_current_gPerA * (rawCurrent_mA / 1000.0f);
+    rawVibResidual_g  = rawVibration_g - rawVibPredicted_g;
+    if (rawVibResidual_g < 0.0f) rawVibResidual_g = 0.0f;
+
+    // [OPT-19] Elongation updates once per revolution, when a fresh
+    // primary->secondary gap sample lands — same event-driven cadence as rpm.
+    if (beltGapValid) {
+      if (g_cal.baseline_belt_gap_ms > 0) {
+        rawBeltElongationPct = ((float)rawBeltGapMs - (float)g_cal.baseline_belt_gap_ms)
+                                / (float)g_cal.baseline_belt_gap_ms * 100.0f;
+        if (rawBeltElongationPct < 0.0f) rawBeltElongationPct = 0.0f;
+      }
+      beltGapValid = false;   // consumed
     }
 
     // ---------------------------------------------------------------------
@@ -727,7 +995,10 @@ void safetyTask(void* pv) {
         if ((uint32_t)(nowMs - tBoot) >= BOOT_BLANKING_MS) {
           baselineTemp_C = rawTemperature_C;
           hallReset();
-          lastPassCount = 0;
+          lastRawCount        = 0;      // [OPT-19] parity state, kept in step
+          rawPulseIndex       = 0;      //          with hallReset()'s g_hallCount
+          lastPrimaryStampMs  = 0;
+          beltGapValid        = false;
           lastPassMs    = 0;      // [BUGFIX-1] was `nowMs`; see rotation block above
           g_state       = ST_WAITING_PASS_1;
         }
@@ -739,11 +1010,12 @@ void safetyTask(void* pv) {
           // No magnet in 10 s: the shaft is not turning, the magnet has come
           // off, or the hall sensor is dead. All three are unsafe.
           executeTrip(CAUSE_SENSOR_FAILURE, nowMs, sampleUs,
-                      rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm);
+                      rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm,
+                      0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
           break;
         }
         if (newPass) {
-          t1 = passStampMs;
+          t1 = rawStampMs;
           calCurrent.reset();
           calVibration.reset();
           calEntryMs = nowMs;
@@ -758,12 +1030,13 @@ void safetyTask(void* pv) {
 
         if ((uint32_t)(nowMs - calEntryMs) >= PASS2_WATCHDOG_MS) {
           executeTrip(CAUSE_CALIBRATION_TIMEOUT, nowMs, sampleUs,
-                      rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm);
+                      rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm,
+                      0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
           break;
         }
 
         if (newPass) {
-          t2 = passStampMs;
+          t2 = rawStampMs;
           const uint32_t nominalPeriod = (t2 > t1) ? (t2 - t1) : 0;
 
           g_cal.baseline_current_mA     = calCurrent.mean();
@@ -779,7 +1052,35 @@ void safetyTask(void* pv) {
           g_cal.thresh_temperature_C    = g_cal.baseline_temperature_C + OFFSET_TEMPERATURE_C;
           g_cal.thresh_period_ms        = (uint32_t)(nominalPeriod * K_PERIOD);
 
+          // [OPT-16] Derived from the baseline current + nominal rpm just
+          // computed above — no separate accumulator needed. (A live
+          // per-sample force accumulator would read ~0 for this whole window:
+          // rpm, and therefore belt speed, is unknown until THIS exact pass.)
+          const float baselineSpeed_mps = computeBeltSpeed_mps(g_cal.nominal_rpm, PULLEY_RADIUS_MM);
+          g_cal.baseline_belt_force_N   = computeBeltForce_N(SUPPLY_VOLTAGE_V,
+                                              g_cal.baseline_current_mA / 1000.0f, baselineSpeed_mps);
+          g_cal.thresh_belt_force_N     = g_cal.baseline_belt_force_N * K_BELT_FORCE;
+
+          // [OPT-18] Current and vibration are both fast per-loop signals, so
+          // this short window is as adequate for their ratio as it already is
+          // for their individual baselines above.
+          const float calCurrentA = calCurrent.mean() / 1000.0f;
+          g_cal.baseline_vib_to_current_gPerA =
+              (calCurrentA > 0.01f) ? (calVibration.mean() / calCurrentA) : 0.0f;
+
+          // [OPT-19] The one primary->secondary gap observed during this same
+          // pass-1/pass-2 window. 0 (monitoring stays quiet) if the second
+          // magnet never triggered the sensor in that window.
+          g_cal.baseline_belt_gap_ms = rawBeltGapMs;
+
           g_calibrated = true;
+
+          // [OPT-17] Thermal resistance needs real steady-state warm-up, not
+          // this ~one-revolution window — start that independent timer now,
+          // at the exact moment ST_STEADY_STATE begins. See the OPT-17 note.
+          thermalBaselineStartMs = nowMs;
+          thermalBaselineAcc.reset();
+          g_thermalBaselineLocked = false;
 
           // [OPT-13] Start the jitter window clean at lock: the single
           // pass-1 -> pass-2 period is the nominal reference, not a sample of
@@ -799,6 +1100,12 @@ void safetyTask(void* pv) {
           p.temperature_C = g_cal.baseline_temperature_C;
           p.rpm           = g_cal.nominal_rpm;
           p.rpm_cv_pct    = 0.0f;
+          p.belt_force_N       = g_cal.baseline_belt_force_N;   // [OPT-16]
+          p.belt_speed_mps     = baselineSpeed_mps;              // [OPT-16]
+          p.thermal_resistance_C_per_W = 0.0f;                   // [OPT-17] not locked yet
+          p.vib_residual_g     = 0.0f;                           // [OPT-18] 0 by definition at baseline
+          p.vib_predicted_g    = g_cal.baseline_vibration_g;     // [OPT-18] model == baseline at baseline
+          p.belt_elongation_pct= 0.0f;                           // [OPT-19] 0% by definition at baseline
           p.warn_level    = WARN_NONE;                         // [OPT-14]
           p.warn_flags    = 0;
           p.loop_hz       = g_loopHz;
@@ -809,6 +1116,10 @@ void safetyTask(void* pv) {
           accCurrent.reset();
           accVibration.reset();
           accTemperature.reset();
+          accBeltForce.reset();
+          accThermalResistance.reset();
+          accVibResidual.reset();
+          accVibPredicted.reset();
           tLastTelemetry = nowMs;
 
           digitalWrite(PIN_LED, HIGH);
@@ -818,6 +1129,18 @@ void safetyTask(void* pv) {
 
       // -- Main operating loop ---------------------------------------------
       case ST_STEADY_STATE: {
+
+        // [OPT-17] Independent thermal-resistance baselining window. Purely
+        // additive bookkeeping — it never touches the relay, and it runs
+        // whether or not this pass ends up tripping on something else.
+        if (!g_thermalBaselineLocked) {
+          if (rawThermalResistance > 0.0f) thermalBaselineAcc.add(rawThermalResistance);
+          if ((uint32_t)(nowMs - thermalBaselineStartMs) >= THERMAL_BASELINE_WINDOW_MS) {
+            g_cal.baseline_thermal_resistance = thermalBaselineAcc.mean();
+            g_cal.thresh_thermal_resistance   = g_cal.baseline_thermal_resistance * K_THERMAL_RESISTANCE;
+            g_thermalBaselineLocked = true;   // fields written FIRST, flag last
+          }
+        }
 
         // =================================================================
         // [I3] THE SAFETY CHECK.
@@ -840,11 +1163,26 @@ void safetyTask(void* pv) {
           // magnet edges, so an ISR-driven period check could never fire on
           // the very fault it is meant to catch.
           cause = CAUSE_ROTATION_STALL;
+        } else if (g_cal.thresh_belt_force_N > 0.0f &&
+                   rawBeltForce_N >= g_cal.thresh_belt_force_N) {
+          // [OPT-16] High force at a speed that hasn't collapsed to a full
+          // stall — a soft jam, distinct from CAUSE_ROTATION_STALL above.
+          cause = CAUSE_BELT_JAM;
+        } else if (g_thermalBaselineLocked &&
+                   rawThermalResistance >= g_cal.thresh_thermal_resistance) {
+          cause = CAUSE_BEARING_DEGRADATION;                          // [OPT-17]
+        } else if (rawVibResidual_g >= OFFSET_VIB_RESIDUAL_TRIP_G) {
+          cause = CAUSE_BEARING_WEAR;                                 // [OPT-18]
+        } else if (rawBeltElongationPct >= BELT_ELONGATION_TRIP_PCT) {
+          cause = CAUSE_BELT_ELONGATION;                              // [OPT-19]
         }
 
         if (cause != CAUSE_NONE) {
           executeTrip(cause, nowMs, sampleUs,
-                      rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm);
+                      rawCurrent_mA, rawVibration_g, rawTemperature_C, rpm,
+                      rawBeltForce_N, rawThermalResistance,
+                      rawVibResidual_g, rawVibPredicted_g,
+                      rawBeltSpeed_mps, rawBeltElongationPct);
           break;
         }
 
@@ -858,7 +1196,9 @@ void safetyTask(void* pv) {
         // trip band [I3].
         // =================================================================
         warnSticky |= evaluateWarnings(rawCurrent_mA, rawVibration_g,
-                                       rawTemperature_C, nowMs, lastPassMs);
+                                       rawTemperature_C, nowMs, lastPassMs,
+                                       rawBeltForce_N, rawThermalResistance,
+                                       rawVibResidual_g, rawBeltElongationPct);
 
         // -----------------------------------------------------------------
         // No violation: accumulate, and publish once per window.
@@ -866,6 +1206,10 @@ void safetyTask(void* pv) {
         accCurrent.add(rawCurrent_mA);
         accVibration.add(rawVibration_g);                       // [I2]
         accTemperature.add(rawTemperature_C);
+        accBeltForce.add(rawBeltForce_N);                       // [OPT-16]
+        accThermalResistance.add(rawThermalResistance);         // [OPT-17]
+        accVibResidual.add(rawVibResidual_g);                   // [OPT-18]
+        accVibPredicted.add(rawVibPredicted_g);                 // [OPT-18]
 
         if ((uint32_t)(nowMs - tLastTelemetry) >= TELEMETRY_PERIOD_MS) {
           // [OPT-13] The CV is computed here, once per 250 ms window — never
@@ -898,10 +1242,20 @@ void safetyTask(void* pv) {
           p.current_mA    = accCurrent.mean();
           p.vibration_g   = accVibration.rms();                 // RMS, not mean
           p.temperature_C = accTemperature.mean();
+          p.belt_force_N       = accBeltForce.mean();               // [OPT-16]
+          p.belt_speed_mps     = rawBeltSpeed_mps;                  // [OPT-16] instantaneous, like rpm
+          p.thermal_resistance_C_per_W = accThermalResistance.mean(); // [OPT-17]
+          p.vib_residual_g     = accVibResidual.mean();             // [OPT-18]
+          p.vib_predicted_g    = accVibPredicted.mean();            // [OPT-18]
+          p.belt_elongation_pct= rawBeltElongationPct;              // [OPT-19] instantaneous, like rpm
           // ... and only THEN reset them.
           accCurrent.reset();
           accVibration.reset();
           accTemperature.reset();
+          accBeltForce.reset();
+          accThermalResistance.reset();
+          accVibResidual.reset();
+          accVibPredicted.reset();
 
           queuePush(p);                                          // [I1]
           tLastTelemetry = nowMs;
@@ -957,7 +1311,9 @@ void safetyTask(void* pv) {
 
 // [SAFETY-PATH][I5] Trip sequence. The ORDER of the statements is the design.
 void executeTrip(TripCause cause, uint32_t nowMs, uint32_t sampleUs,
-                 float cur_mA, float vib_g, float temp_C, float rpm) {
+                 float cur_mA, float vib_g, float temp_C, float rpm,
+                 float beltForce_N, float thermalR, float vibResidual_g,
+                 float vibPredicted_g, float beltSpeed_mps, float beltElongPct) {
 
   assertCutoff();          // <-- FIRST, unconditionally. Physical cutoff has
                            //     already happened by the time any queue or
@@ -995,6 +1351,12 @@ void executeTrip(TripCause cause, uint32_t nowMs, uint32_t sampleUs,
   p.rpm           = rpm;
   p.rpm_cv_pct    = g_rpmCvPct;    // [OPT-13] last full window; how unstable
                                    //          rotation was going into the trip
+  p.belt_force_N       = beltForce_N;      // [OPT-16] RAW, not the window mean
+  p.belt_speed_mps     = beltSpeed_mps;    // [OPT-16]
+  p.thermal_resistance_C_per_W = thermalR; // [OPT-17] RAW
+  p.vib_residual_g     = vibResidual_g;    // [OPT-18] RAW
+  p.vib_predicted_g    = vibPredicted_g;   // [OPT-18]
+  p.belt_elongation_pct= beltElongPct;     // [OPT-19]
   p.confirm_mA    = confirm;
   p.response_us   = response_us;
   p.loop_hz       = g_loopHz;
@@ -1023,6 +1385,10 @@ const char* causeToString(uint8_t c) {
     case CAUSE_ROTATION_STALL:     return "ROTATION_STALL";
     case CAUSE_SENSOR_FAILURE:     return "SENSOR_FAILURE";
     case CAUSE_CALIBRATION_TIMEOUT:return "CALIBRATION_TIMEOUT";
+    case CAUSE_BELT_JAM:           return "BELT_JAM";              // [OPT-16]
+    case CAUSE_BEARING_DEGRADATION:return "BEARING_DEGRADATION";   // [OPT-17]
+    case CAUSE_BEARING_WEAR:       return "BEARING_WEAR";          // [OPT-18]
+    case CAUSE_BELT_ELONGATION:    return "BELT_ELONGATION";       // [OPT-19]
     default:                       return "NONE";
   }
 }
@@ -1052,10 +1418,14 @@ const char* warnLevelToString(uint8_t w) {
 // [OPT-14] Expand the bitfield into named channels so the dashboard never has
 // to know the bit positions.
 static void warnFlagsToJson(JsonArray arr, uint8_t flags) {
-  if (flags & WARNF_CURRENT)     arr.add("CURRENT");
-  if (flags & WARNF_VIBRATION)   arr.add("VIBRATION");
-  if (flags & WARNF_TEMPERATURE) arr.add("TEMPERATURE");
-  if (flags & WARNF_ROTATION)    arr.add("ROTATION");
+  if (flags & WARNF_CURRENT)           arr.add("CURRENT");
+  if (flags & WARNF_VIBRATION)         arr.add("VIBRATION");
+  if (flags & WARNF_TEMPERATURE)       arr.add("TEMPERATURE");
+  if (flags & WARNF_ROTATION)          arr.add("ROTATION");
+  if (flags & WARNF_BELT_FORCE)        arr.add("BELT_FORCE");        // [OPT-16]
+  if (flags & WARNF_BEARING_THERMAL)   arr.add("BEARING_THERMAL");   // [OPT-17]
+  if (flags & WARNF_BEARING_VIBRATION) arr.add("BEARING_VIBRATION"); // [OPT-18]
+  if (flags & WARNF_BELT_ELONGATION)   arr.add("BELT_ELONGATION");   // [OPT-19]
 }
 
 const char* typeToString(uint8_t t) {
@@ -1098,6 +1468,13 @@ static void broadcastPacket(const TelemetryPacket& p) {
     m["temperature_c"] = p.temperature_C;   // window MEAN
     m["rpm"]           = p.rpm;
     m["rpm_cv_pct"]    = p.rpm_cv_pct;      // [OPT-13] shaft-period jitter, %
+    m["belt_force_n"]         = p.belt_force_N;                // [OPT-16] window MEAN
+    m["belt_speed_mps"]       = p.belt_speed_mps;               // [OPT-16]
+    m["thermal_resistance_c_per_w"] = p.thermal_resistance_C_per_W; // [OPT-17] window MEAN
+    m["thermal_baseline_locked"]    = (bool)g_thermalBaselineLocked; // [OPT-17]
+    m["vib_residual_g"]       = p.vib_residual_g;               // [OPT-18] window MEAN
+    m["vib_predicted_g"]      = p.vib_predicted_g;              // [OPT-18] window MEAN
+    m["belt_elongation_pct"]  = p.belt_elongation_pct;          // [OPT-19]
     doc["queue_drops"] = p.queue_drops;
 
   } else if (p.type == PKT_CALIBRATION_LOCKED) {
@@ -1107,12 +1484,26 @@ static void broadcastPacket(const TelemetryPacket& p) {
     b["temperature_c"] = g_cal.baseline_temperature_C;
     b["period_ms"]     = g_cal.nominal_period_ms;
     b["rpm"]           = g_cal.nominal_rpm;
+    b["belt_force_n"]        = g_cal.baseline_belt_force_N;          // [OPT-16]
+    b["belt_gap_ms"]         = g_cal.baseline_belt_gap_ms;           // [OPT-19]
+    b["vib_to_current_g_per_a"] = g_cal.baseline_vib_to_current_gPerA; // [OPT-18]
 
     JsonObject th = doc["thresholds"].to<JsonObject>();
     th["current_mA"]    = g_cal.thresh_current_mA;
     th["vib_g"]         = g_cal.thresh_vibration_g;
     th["temperature_c"] = g_cal.thresh_temperature_C;
     th["period_ms"]     = g_cal.thresh_period_ms;
+    th["belt_force_n"]         = g_cal.thresh_belt_force_N;         // [OPT-16]
+    th["vib_residual_warn_g"]  = OFFSET_VIB_RESIDUAL_WARN_G;        // [OPT-18]
+    th["vib_residual_trip_g"]  = OFFSET_VIB_RESIDUAL_TRIP_G;        // [OPT-18]
+    th["belt_elongation_warn_pct"] = BELT_ELONGATION_WARN_PCT;      // [OPT-19]
+    th["belt_elongation_trip_pct"] = BELT_ELONGATION_TRIP_PCT;      // [OPT-19]
+    // [OPT-17] Not derived yet at this instant — see OPT-17 note. A
+    // late-joining dashboard learns the real figures once HELLO/a later
+    // CALIBRATION_LOCKED-equivalent... in practice it simply watches
+    // thermal_baseline_locked flip true on a TELEMETRY packet.
+    th["thermal_resistance_c_per_w"] = g_cal.thresh_thermal_resistance;
+    th["thermal_baseline_locked"]    = false;
 
     // [OPT-14] The advisory band, published once at lock so the dashboard can
     // draw the warning line on its gauges without recomputing it per packet.
@@ -1121,12 +1512,15 @@ static void broadcastPacket(const TelemetryPacket& p) {
     wt["vib_g"]         = g_cal.thresh_vibration_g   * K_WARN_FRACTION;
     wt["temperature_c"] = g_cal.thresh_temperature_C * K_WARN_FRACTION;
     wt["period_ms"]     = (uint32_t)(g_cal.thresh_period_ms * K_WARN_PERIOD_FRACTION);
+    wt["belt_force_n"]  = g_cal.thresh_belt_force_N * K_WARN_FRACTION;   // [OPT-16]
 
     JsonObject k = doc["factors"].to<JsonObject>();
     k["k_current"]   = K_CURRENT;
     k["k_period"]    = K_PERIOD;
     k["offset_vib_g"]= OFFSET_VIBRATION_G;
     k["offset_temp_c"]= OFFSET_TEMPERATURE_C;
+    k["k_belt_force"]      = K_BELT_FORCE;             // [OPT-16]
+    k["k_thermal_resistance"] = K_THERMAL_RESISTANCE;  // [OPT-17]
 
   } else { // PKT_EMERGENCY_TRIP
     doc["cause"] = causeToString(p.cause);
@@ -1137,12 +1531,22 @@ static void broadcastPacket(const TelemetryPacket& p) {
     tr["temperature_c"] = p.temperature_C;
     tr["rpm"]           = p.rpm;
     tr["rpm_cv_pct"]    = p.rpm_cv_pct;      // [OPT-13] jitter entering the trip
+    tr["belt_force_n"]         = p.belt_force_N;                // [OPT-16] RAW
+    tr["belt_speed_mps"]       = p.belt_speed_mps;              // [OPT-16]
+    tr["thermal_resistance_c_per_w"] = p.thermal_resistance_C_per_W; // [OPT-17] RAW
+    tr["vib_residual_g"]       = p.vib_residual_g;              // [OPT-18] RAW
+    tr["vib_predicted_g"]      = p.vib_predicted_g;             // [OPT-18]
+    tr["belt_elongation_pct"]  = p.belt_elongation_pct;         // [OPT-19]
 
     JsonObject th = doc["thresholds"].to<JsonObject>();
     th["current_mA"]    = g_cal.thresh_current_mA;
     th["vib_g"]         = g_cal.thresh_vibration_g;
     th["temperature_c"] = g_cal.thresh_temperature_C;
     th["period_ms"]     = g_cal.thresh_period_ms;
+    th["belt_force_n"]         = g_cal.thresh_belt_force_N;          // [OPT-16]
+    th["thermal_resistance_c_per_w"] = g_cal.thresh_thermal_resistance; // [OPT-17]
+    th["vib_residual_trip_g"]  = OFFSET_VIB_RESIDUAL_TRIP_G;         // [OPT-18]
+    th["belt_elongation_trip_pct"] = BELT_ELONGATION_TRIP_PCT;       // [OPT-19]
 
     doc["response_us"]  = p.response_us;     // measured, not claimed
     doc["confirm_mA"]   = p.confirm_mA;      // -1 = sensor unreadable
@@ -1255,6 +1659,13 @@ void onWebSocketEvent(uint8_t clientNum, WStype_t type, uint8_t* payload, size_t
         th["vib_g"]         = g_cal.thresh_vibration_g;
         th["temperature_c"] = g_cal.thresh_temperature_C;
         th["period_ms"]     = g_cal.thresh_period_ms;
+        th["belt_force_n"]         = g_cal.thresh_belt_force_N;          // [OPT-16]
+        th["vib_residual_trip_g"]  = OFFSET_VIB_RESIDUAL_TRIP_G;         // [OPT-18]
+        th["belt_elongation_trip_pct"] = BELT_ELONGATION_TRIP_PCT;       // [OPT-19]
+        // [OPT-17] Only meaningful once the separate warm-up window closes —
+        // a late-joining dashboard gates on this flag exactly like Core 1 does.
+        th["thermal_resistance_c_per_w"] = g_cal.thresh_thermal_resistance;
+        th["thermal_baseline_locked"]    = (bool)g_thermalBaselineLocked;
 
         // [OPT-14] Advisory band, so a late-joining dashboard can draw the
         // warning line immediately instead of waiting for the next lock.
@@ -1263,6 +1674,8 @@ void onWebSocketEvent(uint8_t clientNum, WStype_t type, uint8_t* payload, size_t
         wt["vib_g"]         = g_cal.thresh_vibration_g   * K_WARN_FRACTION;
         wt["temperature_c"] = g_cal.thresh_temperature_C * K_WARN_FRACTION;
         wt["period_ms"]     = (uint32_t)(g_cal.thresh_period_ms * K_WARN_PERIOD_FRACTION);
+        wt["belt_force_n"]  = g_cal.thresh_belt_force_N * K_WARN_FRACTION; // [OPT-16]
+        wt["belt_elongation_pct"] = BELT_ELONGATION_WARN_PCT;              // [OPT-19]
       }
       const size_t n = serializeJson(doc, g_jsonBuffer, sizeof(g_jsonBuffer));
       webSocket.sendTXT(clientNum, g_jsonBuffer, n);

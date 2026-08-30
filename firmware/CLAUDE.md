@@ -179,6 +179,34 @@ hardcoded. Do not introduce absolute constants for any trip level.
 | Rotation period | `T_nominal × 1.25` | `K_PERIOD` |
 | Vibration | `a_avg + 2.5 g` | `OFFSET_VIBRATION_G` |
 | Temperature | `Temp_start + 35 °C` | `OFFSET_TEMPERATURE_C` |
+| Belt force (v2.3.0) | `F_avg × 1.75` | `K_BELT_FORCE` |
+| Thermal resistance (v2.3.0) | `R_th_avg × 2.60` | `K_THERMAL_RESISTANCE` |
+| Vibration residual (v2.3.0) | fixed offset, `1.75 g` | `OFFSET_VIB_RESIDUAL_TRIP_G` |
+| Belt elongation (v2.3.0) | fixed `%` of baseline gap, `8.0%` | `BELT_ELONGATION_TRIP_PCT` |
+
+The last two are deliberately fixed offsets/percentages rather than multiples
+of a per-motor baseline: a residual and a percent-growth are already
+normalized quantities (a delta and a ratio, respectively), so multiplying them
+by a further per-motor factor would compound two unrelated scales. This
+mirrors `OFFSET_VIBRATION_G`/`OFFSET_TEMPERATURE_C` above, which are the same
+kind of fixed-offset threshold for the same reason.
+
+**Thermal resistance is not derived at calibration lock like the other four.**
+The pass-1/pass-2 window is ~one shaft revolution; thermal time constants are
+minutes, so the motor has not heat-soaked by the time that window closes. Its
+baseline instead comes from a second, independent warm-up window
+(`THERMAL_BASELINE_WINDOW_MS`) that runs quietly inside `ST_STEADY_STATE`,
+gated by its own flag (`g_thermalBaselineLocked`) rather than `g_calibrated`.
+Before that flag flips, `BEARING_DEGRADATION` cannot trip or warn — this is the
+same "not ready yet" posture the rest of the node takes before calibration,
+just on a later timer. See `OPT-17` in `motor_guard.ino`.
+
+**Belt elongation shares the existing single hall sensor** with a second
+passive magnet on the belt — no new GPIO. See `OPT-19` in `motor_guard.ino` for
+the parity-based classification that keeps this from corrupting rpm/stall/
+calibration, and the bench-test requirement that both magnets be mounted
+before flashing (with only one magnet present, rpm/stall timing silently
+degrades to ~half its designed responsiveness).
 
 **Warning tier.** Advisory levels are a *fraction of the derived trip
 threshold* (`K_WARN_FRACTION`, `K_WARN_PERIOD_FRACTION`), never independent
@@ -295,6 +323,16 @@ Do not "fix" these:
 - **`confirm_mA` is read 2 ms *after* the cutoff.** That delay is the point — it
   lets the bus settle so the reading is meaningful. It is not in the trip path;
   the relay is already open.
+- **`thermal_resistance_c_per_w` reads `0.0` for the first `THERMAL_BASELINE_WINDOW_MS`
+  of every run (60 s by default), even on a perfectly healthy motor.** This is
+  the separate warm-up baseline, not a dead sensor — `g_thermalBaselineLocked`
+  gates it, independent of `g_calibrated`. Check that flag (mirrored as
+  `metrics.thermal_baseline_locked` on the wire) before reading anything into
+  a `0.0`.
+- **`rpm` reads roughly half the expected value, or `BELT_ELONGATION` never
+  activates (`belt_gap_ms` stays 0 in `CALIBRATION_LOCKED`).** This means the
+  second belt-elongation magnet isn't mounted or isn't triggering the sensor —
+  it is a bench/hardware state, not a firmware bug. See `OPT-19`.
 
 ---
 
@@ -324,7 +362,10 @@ Do not "fix" these:
   override path.
 - INA219 shunt sizing. Stock 0.1 Ω + `setCalibration_32V_2A()` clips near 3.2 A.
   Measure actual motor stall current; fit 0.01 Ω if it exceeds that.
-- Multi-magnet rotation sensing (3 at 120°) to cut stall detection time.
+- Multi-magnet rotation sensing (3 at 120°) to cut stall detection time — note
+  a *2-magnet* variant now exists (v2.3.0, `OPT-19`), but it exists for belt
+  elongation, not to speed up stall detection; primary-pass timing is
+  deliberately kept identical to the single-magnet case rather than sped up.
 - Vibration bandwidth is limited to ~250 Hz by loop rate and 94 Hz by the MPU's
   DLPF. Real bearing-defect frequencies need FIFO burst reads at 1 kHz+.
 
@@ -336,8 +377,11 @@ Terms used in this directory. Shared project terms live in the root `CLAUDE.md`.
 
 - **Blanking** — the 500 ms window after boot during which motor inrush current
   is ignored.
-- **Calibration lock** — the moment the second magnet pass completes and `g_cal`
-  becomes read-only. Emits `CALIBRATION_LOCKED`.
+- **Calibration lock** — the moment the second **primary** pass completes and
+  `g_cal` becomes read-only. Emits `CALIBRATION_LOCKED`. (v2.3.0: with the
+  optional second belt-elongation magnet installed, a secondary pulse may
+  physically occur between the two primary passes — see **Primary / secondary
+  pulse** — but calibration still locks on primary-pass #2, unchanged.)
 - **Black box** — the 100-point circular buffer of raw samples at 20 ms
   (2.0 s of history), frozen on trip and dumped by Core 0.
 - **Post-event black box** — a second, *linear* 50-point buffer (`g_postBox`,
@@ -359,4 +403,21 @@ Terms used in this directory. Shared project terms live in the root `CLAUDE.md`.
   trip record.
 - **Cutoff verification** — reading the INA219 after the relay opens. Its logic
   rail bypasses the relay, so a non-zero reading means welded contacts.
-- **Pass** — one magnet transit past the hall sensor; one shaft revolution.
+- **Pass** — a **primary** magnet transit past the hall sensor; one shaft
+  revolution. (v2.3.0: with the optional second belt-elongation magnet
+  installed, only odd-parity raw pulses count as a "pass" — see **Primary /
+  secondary pulse** below.)
+- **Primary / secondary pulse** (v2.3.0, `OPT-19`) — with two magnets sharing
+  one hall sensor, raw pulses are classified by arrival parity, not by which
+  magnet triggered them (the sensor can't tell). Odd pulses are "primary" and
+  reproduce the original one-pulse-per-revolution timing exactly (rpm, stall,
+  calibration); even pulses are "secondary" and feed only belt elongation.
+- **Belt gap** — the time between a primary pulse and the following secondary
+  pulse, i.e. the two magnets' physical separation expressed as a duration at
+  the current belt speed. Its value at calibration lock is the healthy
+  baseline; growth against that baseline is belt elongation.
+- **Thermal baseline lock** (v2.3.0, `OPT-17`) — `g_thermalBaselineLocked`, set
+  once a warm-up window inside `ST_STEADY_STATE` closes and
+  `baseline_thermal_resistance`/`thresh_thermal_resistance` are written. A
+  second, later lock on top of `g_calibrated`, needed because thermal time
+  constants are far longer than the pass-1/pass-2 calibration window.

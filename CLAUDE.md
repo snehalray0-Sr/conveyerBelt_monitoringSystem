@@ -1,4 +1,4 @@
-# ConveyorPulse — Project Context (SIH26008) — firmware v2.2.0
+# ConveyorPulse — Project Context (SIH26008) — firmware v2.3.0
 
 ## Response conventions
 - Default to plain text/markdown explanations in chat — do not create HTML files, artifacts, or other output files unless I explicitly ask for one (e.g. "make a file", "save this as").
